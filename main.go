@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"hash/crc32"
 	"log"
 	"time"
@@ -19,6 +20,9 @@ const Header = 4 + 8 + 1 + 4 + 4
 func main() {
 	encoded := encode(uint64(time.Now().UnixMilli()), 0x00, []byte("Oz"), []byte("Testing_Ideas"))
 	log.Printf("Encoded:\n%s", hex.Dump(encoded))
+	log.Printf("\n\n")
+	decoded, _ := decode(encoded)
+	log.Printf("Decoded:\n%+v", decoded)
 }
 
 func encode(epoch uint64, typ byte, key, val []byte) []byte {
@@ -35,11 +39,26 @@ func encode(epoch uint64, typ byte, key, val []byte) []byte {
 
 type Block struct {
 	Epoch     uint64
-	Type      uint32
+	Type      byte
 	KeySize   uint32
 	ValueSize uint32
 	Key       string
 	Value     string
 }
 
-// func decode([]byte record)
+func decode(data []byte) (Block, error) {
+	crc := binary.LittleEndian.Uint32(data[:4])
+	bcrc := crc32.ChecksumIEEE(data[4:])
+	if crc != bcrc {
+		return Block{}, fmt.Errorf("crc does not match")
+	}
+
+	block := Block{}
+	block.Epoch = binary.LittleEndian.Uint64(data[4:12])
+	block.Type = data[12]
+	block.KeySize = binary.LittleEndian.Uint32(data[13:17])
+	block.ValueSize = binary.LittleEndian.Uint32(data[17:21])
+	block.Key = string(data[21 : 21+block.KeySize])
+	block.Value = string(data[21+block.KeySize:])
+	return block, nil
+}
