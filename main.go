@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log"
+	"math"
 	"time"
 )
 
@@ -17,6 +18,29 @@ import (
 // Value size => 4 byte
 const Header = 4 + 8 + 1 + 4 + 4
 
+const (
+	offEpoch     = 4
+	offType      = 12
+	offKeySize   = 13
+	offValueSize = 17
+	offKey       = 21
+)
+
+const (
+	PUT    = 0x00
+	DELETE = 0x01
+)
+
+var validOps = map[byte]bool{
+	PUT:    true,
+	DELETE: true,
+}
+
+func isValidOp(b byte) bool {
+	_, ok := validOps[b]
+	return ok
+}
+
 func main() {
 	encoded := encode(uint64(time.Now().UnixMilli()), 0x00, []byte("Oz"), []byte("Testing_Ideas"))
 	log.Printf("Encoded:\n%s", hex.Dump(encoded))
@@ -26,14 +50,20 @@ func main() {
 }
 
 func encode(epoch uint64, typ byte, key, val []byte) []byte {
+	require(len(key) > 0, "key must not be empty")
+	require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
+	require(len(val) <= math.MaxUint32, "val too large: %d bytes (max %d)", len(val), math.MaxUint32)
+	require(isValidOp(typ), "invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", typ)
+
 	buf := make([]byte, Header+len(key)+len(val))
-	binary.LittleEndian.PutUint64(buf[4:], epoch)
-	buf[12] = typ
-	binary.LittleEndian.PutUint32(buf[13:], uint32(len(key)))
-	binary.LittleEndian.PutUint32(buf[17:], uint32(len(val)))
-	copy(buf[21:], key)
-	copy(buf[21+len(key):], val)
-	binary.LittleEndian.PutUint32(buf[0:], crc32.ChecksumIEEE(buf[4:]))
+	binary.LittleEndian.PutUint64(buf[offEpoch:], epoch)
+	buf[offType] = typ
+	binary.LittleEndian.PutUint32(buf[offKeySize:], uint32(len(key)))
+	binary.LittleEndian.PutUint32(buf[offValueSize:], uint32(len(val)))
+	copy(buf[offKey:], key)
+	copy(buf[offKey+len(key):], val)
+	binary.LittleEndian.PutUint32(buf[0:], crc32.ChecksumIEEE(buf[offEpoch:]))
+
 	return buf
 }
 
@@ -47,18 +77,32 @@ type Block struct {
 }
 
 func decode(data []byte) (Block, error) {
-	crc := binary.LittleEndian.Uint32(data[:4])
-	bcrc := crc32.ChecksumIEEE(data[4:])
+	if len(data) < Header {
+		return Block{}, fmt.Errorf("record too short: %d bytes, need at least %d", len(data), Header)
+	}
+
+	crc := binary.LittleEndian.Uint32(data[:offEpoch])
+	bcrc := crc32.ChecksumIEEE(data[offEpoch:])
 	if crc != bcrc {
-		return Block{}, fmt.Errorf("crc does not match")
+		return Block{}, fmt.Errorf("crc mismatch: stored=0x%08x computed=0x%08x", crc, bcrc)
 	}
 
 	block := Block{}
-	block.Epoch = binary.LittleEndian.Uint64(data[4:12])
-	block.Type = data[12]
-	block.KeySize = binary.LittleEndian.Uint32(data[13:17])
-	block.ValueSize = binary.LittleEndian.Uint32(data[17:21])
-	block.Key = string(data[21 : 21+block.KeySize])
-	block.Value = string(data[21+block.KeySize:])
+	block.Epoch = binary.LittleEndian.Uint64(data[offEpoch:offType])
+	block.Type = data[offType]
+	if !isValidOp(block.Type) {
+		return Block{}, fmt.Errorf("invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", block.Type)
+	}
+	block.KeySize = binary.LittleEndian.Uint32(data[offKeySize:offValueSize])
+	block.ValueSize = binary.LittleEndian.Uint32(data[offValueSize:offKey])
+
+	if Header+int(block.KeySize)+int(block.ValueSize) != len(data) {
+		return Block{}, fmt.Errorf("sizes inconsistent with buffer: header=%d key=%d val=%d total=%d",
+			Header, block.KeySize, block.ValueSize, len(data))
+	}
+
+	block.Key = string(data[offKey : offKey+block.KeySize])
+	block.Value = string(data[offKey+block.KeySize:])
+
 	return block, nil
 }

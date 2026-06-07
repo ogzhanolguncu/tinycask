@@ -5,19 +5,19 @@ import "fmt"
 // Enabled lets you compile contracts out in production builds.
 var Enabled = true
 
-func Require(cond bool, msg string, args ...any) {
+func require(cond bool, msg string, args ...any) {
 	check(cond, "precondition", msg, args...)
 }
 
-func Ensure(cond bool, msg string, args ...any) {
+func ensure(cond bool, msg string, args ...any) {
 	check(cond, "postcondition", msg, args...)
 }
 
-func Invariant(cond bool, msg string, args ...any) {
+func invariant(cond bool, msg string, args ...any) {
 	check(cond, "invariant", msg, args...)
 }
 
-func Assert(cond bool, msg string, args ...any) {
+func assert(cond bool, msg string, args ...any) {
 	check(cond, "assertion", msg, args...)
 }
 
