@@ -29,23 +29,25 @@ const (
 	Header = offKey // header ends where the key begins
 )
 
+type OpType byte
+
 const (
-	PUT    = 0x00
-	DELETE = 0x01
+	PUT    OpType = 0x00
+	DELETE OpType = 0x01
 )
 
-var validOps = map[byte]bool{
+var validOps = map[OpType]bool{
 	PUT:    true,
 	DELETE: true,
 }
 
-func isValidOp(b byte) bool {
+func isValidOp(b OpType) bool {
 	_, ok := validOps[b]
 	return ok
 }
 
 func main() {
-	encoded := encode(uint64(time.Now().UnixMilli()), 0x00, []byte("Oz"), []byte("Testing_Ideas"))
+	encoded := encode(uint64(time.Now().UnixMilli()), PUT, []byte("Oz"), []byte("Testing_Ideas"))
 	log.Printf("Encoded:\n%s", hex.Dump(encoded))
 	log.Printf("\n\n")
 	decoded, err := decode(encoded)
@@ -55,7 +57,7 @@ func main() {
 	log.Printf("Decoded:\n%+v", decoded)
 }
 
-func encode(epoch uint64, typ byte, key, val []byte) []byte {
+func encode(epoch uint64, typ OpType, key, val []byte) []byte {
 	contract.Require(len(key) > 0, "key must not be empty")
 	contract.Require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
 	contract.Require(len(val) <= math.MaxUint32, "val too large: %d bytes (max %d)", len(val), math.MaxUint32)
@@ -63,7 +65,7 @@ func encode(epoch uint64, typ byte, key, val []byte) []byte {
 
 	buf := make([]byte, Header+len(key)+len(val))
 	binary.LittleEndian.PutUint64(buf[offEpoch:], epoch)
-	buf[offType] = typ
+	buf[offType] = byte(typ)
 	binary.LittleEndian.PutUint32(buf[offKeySize:], uint32(len(key)))
 	binary.LittleEndian.PutUint32(buf[offValueSize:], uint32(len(val)))
 	copy(buf[offKey:], key)
@@ -75,7 +77,7 @@ func encode(epoch uint64, typ byte, key, val []byte) []byte {
 
 type Block struct {
 	Epoch     uint64
-	Type      byte
+	Type      OpType
 	KeySize   uint32
 	ValueSize uint32
 	Key       string
@@ -95,7 +97,7 @@ func decode(data []byte) (Block, error) {
 
 	block := Block{}
 	block.Epoch = binary.LittleEndian.Uint64(data[offEpoch:offType])
-	block.Type = data[offType]
+	block.Type = OpType(data[offType])
 	if !isValidOp(block.Type) {
 		return Block{}, fmt.Errorf("invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", block.Type)
 	}

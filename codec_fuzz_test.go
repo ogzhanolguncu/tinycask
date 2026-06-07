@@ -23,16 +23,16 @@ func FuzzRoundTrip(f *testing.F) {
 	f.Add(uint64(1), byte(0xFF), []byte("k"), []byte("v"))                                         // invalid type → exercises the Skip path
 
 	f.Fuzz(func(t *testing.T, epoch uint64, typ byte, key, val []byte) {
-		if len(key) == 0 || !isValidOp(typ) {
+		if len(key) == 0 || !isValidOp(OpType(typ)) {
 			t.Skip()
 		}
 
-		encoded := encode(epoch, typ, key, val)
+		encoded := encode(epoch, OpType(typ), key, val)
 		decoded, err := decode(encoded)
 		require.NoError(t, err, "decode of freshly encoded data")
 
 		require.Equal(t, epoch, decoded.Epoch, "epoch mismatch")
-		require.Equal(t, typ, decoded.Type, "type mismatch")
+		require.Equal(t, OpType(typ), decoded.Type, "type mismatch")
 		require.Equal(t, string(key), decoded.Key, "key mismatch")
 		require.Equal(t, string(val), decoded.Value, "value mismatch")
 	})
