@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"iter"
 	"log"
 	"math"
 	"time"
@@ -114,3 +116,23 @@ func decode(data []byte) (Block, error) {
 
 	return block, nil
 }
+
+var (
+	ErrKeyNotFound    = errors.New("tinycask: key not found")
+	ErrDatabaseClosed = errors.New("tinycask: database closed")
+	ErrChecksumFailed = errors.New("tinycask: checksum failed")
+	ErrKeyTooLarge    = errors.New("tinycask: key too large")
+	ErrValueTooLarge  = errors.New("tinycask: value too large")
+	ErrEmptyKey       = errors.New("tinycask: empty key")
+)
+
+type Tinycask interface {
+	Get(key string) ([]byte, error)
+	Put(key string, value []byte) error
+	Delete(key string) error
+	Keys() iter.Seq[string]
+	Fold(fn func(key string, value []byte) bool) error
+	Close() error
+}
+
+func Open(dir string) (Tinycask, error)
