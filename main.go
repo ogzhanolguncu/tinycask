@@ -2,13 +2,14 @@ package main
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"iter"
 	"log"
 	"math"
+	"os"
+	"sync"
 	"time"
 
 	contract "github.com/ogzhanolguncu/bitcask/pkg"
@@ -49,14 +50,31 @@ func isValidOp(b OpType) bool {
 }
 
 func main() {
-	encoded := encode(uint64(time.Now().UnixMilli()), PUT, []byte("Oz"), []byte("Testing_Ideas"))
-	log.Printf("Encoded:\n%s", hex.Dump(encoded))
-	log.Printf("\n\n")
-	decoded, err := decode(encoded)
+	tinycask, err := Open(fmt.Sprintf("data/%09d.data", 1))
 	if err != nil {
-		log.Fatalf("decode: %v", err)
+		log.Fatalf("tinycask open: %v", err)
 	}
-	log.Printf("Decoded:\n%+v", decoded)
+
+	tinycask.Put("oz", []byte("testing-put"))
+	if err != nil {
+		log.Fatalf("tinycask put: %v", err)
+	}
+
+	data, err := tinycask.Get("oz")
+	if err != nil {
+		log.Fatalf("tinycask get: %v", err)
+	}
+	log.Printf("%q returned %s", "oz", string(data))
+
+	tinycask.Put("testing-second-record", []byte("second-record"))
+	if err != nil {
+		log.Fatalf("tinycask put: %v", err)
+	}
+	data, err = tinycask.Get("testing-second-record")
+	if err != nil {
+		log.Fatalf("tinycask get: %v", err)
+	}
+	log.Printf("%q returned %s", "testing-second-record", string(data))
 }
 
 func encode(epoch uint64, typ OpType, key, val []byte) []byte {
@@ -83,7 +101,7 @@ type Block struct {
 	KeySize   uint32
 	ValueSize uint32
 	Key       string
-	Value     string
+	Value     []byte
 }
 
 func decode(data []byte) (Block, error) {
@@ -112,7 +130,7 @@ func decode(data []byte) (Block, error) {
 	}
 
 	block.Key = string(data[offKey : offKey+block.KeySize])
-	block.Value = string(data[offKey+block.KeySize:])
+	block.Value = data[offKey+block.KeySize:]
 
 	return block, nil
 }
@@ -124,15 +142,117 @@ var (
 	ErrKeyTooLarge    = errors.New("tinycask: key too large")
 	ErrValueTooLarge  = errors.New("tinycask: value too large")
 	ErrEmptyKey       = errors.New("tinycask: empty key")
+	ErrCorrupted      = errors.New("tinycask: data corrupted")
 )
 
 type Tinycask interface {
 	Get(key string) ([]byte, error)
-	Put(key string, value []byte) error
+	Put(key string, val []byte) error
 	Delete(key string) error
 	Keys() iter.Seq[string]
-	Fold(fn func(key string, value []byte) bool) error
+	Fold(fn func(key string, val []byte) bool) error
 	Close() error
 }
 
-func Open(dir string) (Tinycask, error)
+type Entry struct {
+	FileID      string
+	ValueSize   uint32
+	ValueOffset int64
+	Epoch       int64
+}
+
+type tinycask struct {
+	f      *os.File
+	keydir map[string]Entry
+	mu     *sync.RWMutex
+	offset int
+	dir    string
+	broken bool
+}
+
+func Open(dir string) (Tinycask, error) {
+	f, err := os.OpenFile(dir, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the file at %s: %w", dir, err)
+	}
+	return &tinycask{
+		f:      f,
+		keydir: make(map[string]Entry),
+		offset: 0,
+		dir:    dir,
+		broken: false,
+		mu:     &sync.RWMutex{},
+	}, nil
+}
+
+func (t *tinycask) Put(key string, val []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.broken {
+		return ErrCorrupted
+	}
+
+	if key == "" {
+		return ErrEmptyKey
+	}
+	if len(key) > math.MaxUint32 {
+		return fmt.Errorf("key length %d exceeds maximum: %w", len(key), ErrKeyTooLarge)
+	}
+	if len(val) > math.MaxUint32 {
+		return fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
+	}
+
+	now := time.Now().UnixMilli()
+
+	enc := encode(uint64(now), PUT, []byte(key), val)
+	n, err := t.f.Write(enc)
+	if err != nil {
+		// remove the partial record so file length == t.offset again
+		if n > 0 {
+			if terr := t.f.Truncate(int64(t.offset)); terr != nil {
+				t.broken = true // can't recover; refuse further writes to this file
+				return fmt.Errorf("truncate after partial write: %v: %w", terr, ErrCorrupted)
+			}
+		}
+		return err
+	}
+
+	valSize := len(val)
+	valOffset := t.offset + Header + len(key)
+	t.offset = valOffset + len(val)
+
+	t.keydir[key] = Entry{
+		FileID:      t.dir,
+		ValueSize:   uint32(valSize),
+		ValueOffset: int64(valOffset),
+		Epoch:       now,
+	}
+
+	return nil
+}
+
+func (t *tinycask) Get(key string) ([]byte, error) {
+	if key == "" {
+		return nil, ErrEmptyKey
+	}
+
+	t.mu.RLock()
+	e, found := t.keydir[key]
+	t.mu.RUnlock()
+	if !found {
+		return nil, ErrKeyNotFound
+	}
+
+	buf := make([]byte, e.ValueSize)
+	if _, err := t.f.ReadAt(buf, e.ValueOffset); err != nil {
+		return nil, err
+	}
+
+	return buf, nil
+}
+
+func (t *tinycask) Delete(key string) error                 { return nil }
+func (t *tinycask) Keys() iter.Seq[string]                  { return nil }
+func (t *tinycask) Fold(fn func(string, []byte) bool) error { return nil }
+func (t *tinycask) Close() error                            { return t.f.Close() }
