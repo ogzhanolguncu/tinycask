@@ -1,23 +1,23 @@
-package main
+package contract
 
 import "fmt"
 
 // Enabled lets you compile contracts out in production builds.
 var Enabled = true
 
-func require(cond bool, msg string, args ...any) {
+func Require(cond bool, msg string, args ...any) {
 	check(cond, "precondition", msg, args...)
 }
 
-func ensure(cond bool, msg string, args ...any) {
+func Ensure(cond bool, msg string, args ...any) {
 	check(cond, "postcondition", msg, args...)
 }
 
-func invariant(cond bool, msg string, args ...any) {
+func Invariant(cond bool, msg string, args ...any) {
 	check(cond, "invariant", msg, args...)
 }
 
-func assert(cond bool, msg string, args ...any) {
+func Assert(cond bool, msg string, args ...any) {
 	check(cond, "assertion", msg, args...)
 }
 

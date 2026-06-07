@@ -8,22 +8,25 @@ import (
 	"log"
 	"math"
 	"time"
+
+	contract "github.com/ogzhanolguncu/bitcask/pkg"
 )
 
-// Header order is:
-// CRC => 4 bytes
-// Epoch => 8 bytes
-// Type => 0x00 PUT, 0x01 DELETE => 1 byte
-// Key Size => 4 byte
-// Value size => 4 byte
-const Header = 4 + 8 + 1 + 4 + 4
-
 const (
-	offEpoch     = 4
-	offType      = 12
-	offKeySize   = 13
-	offValueSize = 17
-	offKey       = 21
+	offCRC       = 0
+	crcSize      = 4
+	offEpoch     = offCRC + crcSize
+	offType      = offEpoch + 8
+	offKeySize   = offType + 1
+	offValueSize = offKeySize + 4
+	offKey       = offValueSize + 4
+	// Header order is:
+	// CRC => 4 bytes
+	// Epoch => 8 bytes
+	// Type => 0x00 PUT, 0x01 DELETE => 1 byte
+	// Key Size => 4 byte
+	// Value size => 4 byte
+	Header = offKey // header ends where the key begins
 )
 
 const (
@@ -45,15 +48,18 @@ func main() {
 	encoded := encode(uint64(time.Now().UnixMilli()), 0x00, []byte("Oz"), []byte("Testing_Ideas"))
 	log.Printf("Encoded:\n%s", hex.Dump(encoded))
 	log.Printf("\n\n")
-	decoded, _ := decode(encoded)
+	decoded, err := decode(encoded)
+	if err != nil {
+		log.Fatalf("decode: %v", err)
+	}
 	log.Printf("Decoded:\n%+v", decoded)
 }
 
 func encode(epoch uint64, typ byte, key, val []byte) []byte {
-	require(len(key) > 0, "key must not be empty")
-	require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
-	require(len(val) <= math.MaxUint32, "val too large: %d bytes (max %d)", len(val), math.MaxUint32)
-	require(isValidOp(typ), "invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", typ)
+	contract.Require(len(key) > 0, "key must not be empty")
+	contract.Require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
+	contract.Require(len(val) <= math.MaxUint32, "val too large: %d bytes (max %d)", len(val), math.MaxUint32)
+	contract.Require(isValidOp(typ), "invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", typ)
 
 	buf := make([]byte, Header+len(key)+len(val))
 	binary.LittleEndian.PutUint64(buf[offEpoch:], epoch)
@@ -62,7 +68,7 @@ func encode(epoch uint64, typ byte, key, val []byte) []byte {
 	binary.LittleEndian.PutUint32(buf[offValueSize:], uint32(len(val)))
 	copy(buf[offKey:], key)
 	copy(buf[offKey+len(key):], val)
-	binary.LittleEndian.PutUint32(buf[0:], crc32.ChecksumIEEE(buf[offEpoch:]))
+	binary.LittleEndian.PutUint32(buf[offCRC:offCRC+crcSize], crc32.ChecksumIEEE(buf[offEpoch:]))
 
 	return buf
 }
@@ -81,7 +87,7 @@ func decode(data []byte) (Block, error) {
 		return Block{}, fmt.Errorf("record too short: %d bytes, need at least %d", len(data), Header)
 	}
 
-	crc := binary.LittleEndian.Uint32(data[:offEpoch])
+	crc := binary.LittleEndian.Uint32(data[offCRC : offCRC+crcSize])
 	bcrc := crc32.ChecksumIEEE(data[offEpoch:])
 	if crc != bcrc {
 		return Block{}, fmt.Errorf("crc mismatch: stored=0x%08x computed=0x%08x", crc, bcrc)
