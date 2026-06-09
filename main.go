@@ -178,7 +178,7 @@ func Open(dir string) (Tinycask, error) {
 		if _, err := f.ReadAt(body, offset+Header); err != nil {
 			return nil, err
 		}
-		// TODO: Add CRC check here
+		// TODO: Add CRC check here, and tests for replay
 		key := string(body[:keySize])
 		keydir[key] = Entry{
 			FileID:       dir,
