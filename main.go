@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"iter"
 	"log"
 	"math"
@@ -50,41 +51,21 @@ func isValidOp(b OpType) bool {
 }
 
 func main() {
-	tinycask, err := Open(fmt.Sprintf("data/%09d.data", 1))
-	if err != nil {
-		log.Fatalf("tinycask open: %v", err)
-	}
-
-	tinycask.Put("oz", []byte("testing-put"))
-	if err != nil {
-		log.Fatalf("tinycask put: %v", err)
-	}
-
-	data, err := tinycask.Get("oz")
-	if err != nil {
-		log.Fatalf("tinycask get: %v", err)
-	}
-	log.Printf("%q returned %s", "oz", string(data))
-
-	tinycask.Put("testing-second-record", []byte("second-record"))
-	if err != nil {
-		log.Fatalf("tinycask put: %v", err)
-	}
-	data, err = tinycask.Get("testing-second-record")
-	if err != nil {
-		log.Fatalf("tinycask get: %v", err)
-	}
-	log.Printf("%q returned %s", "testing-second-record", string(data))
+	Open(fmt.Sprintf("data/%09d.data", 1))
+	// tinycask.Put("oz", []byte("oz1"))
+	// tinycask.Put("aa", []byte("aa1"))
+	// tinycask.Put("bb", []byte("bb1"))
+	// tinycask.Put("cc", []byte("cc1"))
 }
 
-func encode(epoch uint64, typ OpType, key, val []byte) []byte {
+func encode(epoch int64, typ OpType, key, val []byte) []byte {
 	contract.Require(len(key) > 0, "key must not be empty")
 	contract.Require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
 	contract.Require(len(val) <= math.MaxUint32, "val too large: %d bytes (max %d)", len(val), math.MaxUint32)
 	contract.Require(isValidOp(typ), "invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", typ)
 
 	buf := make([]byte, Header+len(key)+len(val))
-	binary.LittleEndian.PutUint64(buf[offEpoch:], epoch)
+	binary.LittleEndian.PutUint64(buf[offEpoch:], uint64(epoch))
 	buf[offType] = byte(typ)
 	binary.LittleEndian.PutUint32(buf[offKeySize:], uint32(len(key)))
 	binary.LittleEndian.PutUint32(buf[offValueSize:], uint32(len(val)))
@@ -96,7 +77,7 @@ func encode(epoch uint64, typ OpType, key, val []byte) []byte {
 }
 
 type Block struct {
-	Epoch     uint64
+	Epoch     int64
 	Type      OpType
 	KeySize   uint32
 	ValueSize uint32
@@ -116,7 +97,7 @@ func decode(data []byte) (Block, error) {
 	}
 
 	block := Block{}
-	block.Epoch = binary.LittleEndian.Uint64(data[offEpoch:offType])
+	block.Epoch = int64(binary.LittleEndian.Uint64(data[offEpoch:offType]))
 	block.Type = OpType(data[offType])
 	if !isValidOp(block.Type) {
 		return Block{}, fmt.Errorf("invalid op type 0x%02x (valid: PUT=0x00, DELETE=0x01)", block.Type)
@@ -155,10 +136,11 @@ type Tinycask interface {
 }
 
 type Entry struct {
-	FileID      string
-	ValueSize   uint32
-	ValueOffset int64
-	Epoch       int64
+	FileID       string
+	RecordSize   uint32 // Header + keySize + valueSize
+	RecordOffset int64  // start of record (offCRC)
+	ValueSize    uint32
+	Epoch        int64
 }
 
 type tinycask struct {
@@ -175,9 +157,44 @@ func Open(dir string) (Tinycask, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot open the file at %s: %w", dir, err)
 	}
+
+	keydir := make(map[string]Entry)
+	var offset int64 = 0
+
+	for {
+		buf := make([]byte, Header)
+		if _, err := f.ReadAt(buf, offset); err != nil {
+			if errors.Is(err, io.EOF) {
+				break // EOF
+			}
+			return nil, err
+		}
+
+		epoch := int64(binary.LittleEndian.Uint64(buf[offEpoch:offType]))
+		keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
+		valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
+
+		body := make([]byte, keySize+valSize)
+		if _, err := f.ReadAt(body, offset+Header); err != nil {
+			return nil, err
+		}
+		// TODO: Add CRC check here
+		key := string(body[:keySize])
+		keydir[key] = Entry{
+			FileID:       dir,
+			RecordOffset: offset,
+			RecordSize:   Header + keySize + valSize,
+			ValueSize:    valSize,
+			Epoch:        epoch,
+		}
+		offset += Header + int64(keySize) + int64(valSize)
+
+	}
+
+	log.Printf("KEYDIR %+v", keydir)
 	return &tinycask{
 		f:      f,
-		keydir: make(map[string]Entry),
+		keydir: keydir,
 		offset: 0,
 		dir:    dir,
 		broken: false,
@@ -205,7 +222,7 @@ func (t *tinycask) Put(key string, val []byte) error {
 
 	now := time.Now().UnixMilli()
 
-	enc := encode(uint64(now), PUT, []byte(key), val)
+	enc := encode(now, PUT, []byte(key), val)
 	n, err := t.f.Write(enc)
 	if err != nil {
 		// remove the partial record so file length == t.offset again
@@ -219,20 +236,26 @@ func (t *tinycask) Put(key string, val []byte) error {
 	}
 
 	valSize := len(val)
-	valOffset := t.offset + Header + len(key)
-	t.offset = valOffset + len(val)
+	recordSize := Header + uint32(len(key)) + uint32(valSize)
 
 	t.keydir[key] = Entry{
-		FileID:      t.dir,
-		ValueSize:   uint32(valSize),
-		ValueOffset: int64(valOffset),
-		Epoch:       now,
+		FileID:       t.dir,
+		ValueSize:    uint32(valSize),
+		RecordSize:   recordSize,
+		RecordOffset: int64(t.offset),
+		Epoch:        now,
 	}
+
+	t.offset += int(recordSize)
 
 	return nil
 }
 
 func (t *tinycask) Get(key string) ([]byte, error) {
+	if t.broken {
+		return nil, ErrCorrupted
+	}
+
 	if key == "" {
 		return nil, ErrEmptyKey
 	}
@@ -244,12 +267,16 @@ func (t *tinycask) Get(key string) ([]byte, error) {
 		return nil, ErrKeyNotFound
 	}
 
-	buf := make([]byte, e.ValueSize)
-	if _, err := t.f.ReadAt(buf, e.ValueOffset); err != nil {
+	buf := make([]byte, e.RecordSize)
+	if _, err := t.f.ReadAt(buf, e.RecordOffset); err != nil {
 		return nil, err
 	}
+	block, err := decode(buf)
+	if err != nil {
+		return nil, ErrChecksumFailed
+	}
 
-	return buf, nil
+	return block.Value, nil
 }
 
 func (t *tinycask) Delete(key string) error                 { return nil }

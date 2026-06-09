@@ -10,19 +10,20 @@ import (
 
 func FuzzRoundTrip(f *testing.F) {
 	// typical
-	f.Add(uint64(1717777777000), byte(PUT), []byte("Oz"), []byte("Testing_Ideas"))
+	f.Add(int64(1717777777000), byte(PUT), []byte("Oz"), []byte("Testing_Ideas"))
 
 	// boundaries per field
-	f.Add(uint64(0), byte(PUT), []byte("k"), []byte("v"))                                          // zero epoch
-	f.Add(uint64(math.MaxUint64), byte(PUT), []byte("k"), []byte("v"))                             // max epoch
-	f.Add(uint64(1), byte(DELETE), []byte("k"), []byte{})                                          // DELETE, empty value
-	f.Add(uint64(1), byte(PUT), []byte("k"), []byte{})                                             // PUT with empty value (legal? decide!)
-	f.Add(uint64(1), byte(PUT), []byte{0x00}, []byte{0x00})                                        // non-printable, zero bytes
-	f.Add(uint64(1), byte(PUT), []byte("ключ"), []byte("значение"))                                // multibyte UTF-8
-	f.Add(uint64(1), byte(PUT), bytes.Repeat([]byte("k"), 4096), bytes.Repeat([]byte("v"), 1<<16)) // large
-	f.Add(uint64(1), byte(0xFF), []byte("k"), []byte("v"))                                         // invalid type → exercises the Skip path
+	f.Add(int64(0), byte(PUT), []byte("k"), []byte("v"))                                          // zero epoch
+	f.Add(int64(math.MaxInt64), byte(PUT), []byte("k"), []byte("v"))                              // max epoch
+	f.Add(int64(math.MinInt64), byte(PUT), []byte("k"), []byte("v"))                              // min epoch (round-trip bits)
+	f.Add(int64(1), byte(DELETE), []byte("k"), []byte{})                                          // DELETE, empty value
+	f.Add(int64(1), byte(PUT), []byte("k"), []byte{})                                             // PUT with empty value (legal? decide!)
+	f.Add(int64(1), byte(PUT), []byte{0x00}, []byte{0x00})                                        // non-printable, zero bytes
+	f.Add(int64(1), byte(PUT), []byte("ключ"), []byte("значение"))                                // multibyte UTF-8
+	f.Add(int64(1), byte(PUT), bytes.Repeat([]byte("k"), 4096), bytes.Repeat([]byte("v"), 1<<16)) // large
+	f.Add(int64(1), byte(0xFF), []byte("k"), []byte("v"))                                         // invalid type → exercises the Skip path
 
-	f.Fuzz(func(t *testing.T, epoch uint64, typ byte, key, val []byte) {
+	f.Fuzz(func(t *testing.T, epoch int64, typ byte, key, val []byte) {
 		if len(key) == 0 || !isValidOp(OpType(typ)) {
 			t.Skip()
 		}
@@ -34,7 +35,7 @@ func FuzzRoundTrip(f *testing.F) {
 		require.Equal(t, epoch, decoded.Epoch, "epoch mismatch")
 		require.Equal(t, OpType(typ), decoded.Type, "type mismatch")
 		require.Equal(t, string(key), decoded.Key, "key mismatch")
-		require.Equal(t, string(val), decoded.Value, "value mismatch")
+		require.Equal(t, val, decoded.Value, "value mismatch")
 	})
 }
 
