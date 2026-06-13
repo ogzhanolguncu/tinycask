@@ -208,43 +208,40 @@ func (tc *tinycask) replayFromDisk() error {
 	return nil
 }
 
-func (tc *tinycask) Put(key string, val []byte) error {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-
+func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, error) {
 	if tc.broken {
-		return ErrCorrupted
+		return Entry{}, ErrCorrupted
 	}
 
 	if key == "" {
-		return ErrEmptyKey
+		return Entry{}, ErrEmptyKey
 	}
 	if len(key) > math.MaxUint32 {
-		return fmt.Errorf("key length %d exceeds maximum: %w", len(key), ErrKeyTooLarge)
+		return Entry{}, fmt.Errorf("key length %d exceeds maximum: %w", len(key), ErrKeyTooLarge)
 	}
 	if len(val) > math.MaxUint32 {
-		return fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
+		return Entry{}, fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
 	}
 
 	now := time.Now().UnixMilli()
 
-	enc := encode(now, PUT, []byte(key), val)
+	enc := encode(now, op, []byte(key), val)
 	n, err := tc.f.Write(enc)
 	if err != nil {
 		// remove the partial record so file length == t.offset again
 		if n > 0 {
 			if terr := tc.f.Truncate(int64(tc.offset)); terr != nil {
 				tc.broken = true // can't recover; refuse further writes to this file
-				return fmt.Errorf("truncate after partial write: %v: %w", terr, ErrCorrupted)
+				return Entry{}, fmt.Errorf("truncate after partial write: %v: %w", terr, ErrCorrupted)
 			}
 		}
-		return err
+		return Entry{}, err
 	}
 
 	valSize := uint32(len(val))
 	recordSize := Header + uint32(len(key)) + valSize
 
-	tc.keydir[key] = Entry{
+	entry := Entry{
 		FileID:       tc.dir,
 		ValueSize:    valSize,
 		RecordSize:   recordSize,
@@ -254,6 +251,17 @@ func (tc *tinycask) Put(key string, val []byte) error {
 
 	tc.offset += recordSize
 
+	return entry, nil
+}
+
+func (tc *tinycask) Put(key string, val []byte) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	entry, err := tc.appendLocked(key, val, PUT)
+	if err != nil {
+		return err
+	}
+	tc.keydir[key] = entry
 	return nil
 }
 
@@ -285,7 +293,15 @@ func (tc *tinycask) Get(key string) ([]byte, error) {
 	return block.Value, nil
 }
 
-func (tc *tinycask) Delete(key string) error                 { return nil }
+func (tc *tinycask) Delete(key string) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if _, err := tc.appendLocked(key, nil, DELETE); err != nil {
+		return err
+	}
+	delete(tc.keydir, key)
+	return nil
+}
 func (tc *tinycask) Keys() iter.Seq[string]                  { return nil }
 func (tc *tinycask) Fold(fn func(string, []byte) bool) error { return nil }
 func (tc *tinycask) Close() error                            { return tc.f.Close() }
