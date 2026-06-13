@@ -223,6 +223,87 @@ func TestReplay_CorruptedRecord(t *testing.T) {
 	require.ErrorIs(t, err, ErrChecksumFailed)
 }
 
+func TestDelete_ThenGet(t *testing.T) {
+	db := newDB(t)
+
+	require.NoError(t, db.Put("k", []byte("v")))
+	require.NoError(t, db.Delete("k"))
+
+	_, err := db.Get("k")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+}
+
+func TestDelete_Missing_NoOp(t *testing.T) {
+	db := newDB(t)
+
+	require.NoError(t, db.Delete("missing"), "deleting absent key is a no-op success")
+}
+
+func TestDelete_EmptyKey(t *testing.T) {
+	db := newDB(t)
+
+	err := db.Delete("")
+	require.ErrorIs(t, err, ErrEmptyKey)
+}
+
+func TestDelete_BrokenRejected(t *testing.T) {
+	db := newDB(t)
+	db.broken = true
+
+	err := db.Delete("k")
+	require.ErrorIs(t, err, ErrCorrupted)
+}
+
+func TestDelete_ThenPut_Resurrects(t *testing.T) {
+	db := newDB(t)
+
+	require.NoError(t, db.Put("k", []byte("v1")))
+	require.NoError(t, db.Delete("k"))
+	require.NoError(t, db.Put("k", []byte("v2")))
+
+	got, err := db.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), got)
+}
+
+// Replay must drop a key whose last record is a tombstone.
+func TestReplay_DeleteTombstone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("k", []byte("v")))
+	require.NoError(t, db1.Delete("k"))
+	require.NoError(t, db1.Close())
+
+	db2, err := Open(path)
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	_, err = db2.Get("k")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+}
+
+// Put after delete must survive replay: last write wins across a tombstone.
+func TestReplay_DeleteThenPut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("k", []byte("v1")))
+	require.NoError(t, db1.Delete("k"))
+	require.NoError(t, db1.Put("k", []byte("v2")))
+	require.NoError(t, db1.Close())
+
+	db2, err := Open(path)
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), got)
+}
+
 // Corrupting the on-disk record must surface as a checksum failure on Get,
 // not silent bad data.
 func TestGet_CorruptedRecord(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"iter"
+	"log"
 	"math"
 	"os"
 	"sync"
@@ -50,7 +51,10 @@ func isValidOp(b OpType) bool {
 }
 
 func main() {
-	Open(fmt.Sprintf("data/%09d.data", 1))
+	tc, _ := Open(fmt.Sprintf("data/%09d.data", 1))
+	for k := range tc.Keys() {
+		log.Print(k)
+	}
 }
 
 func encode(epoch int64, typ OpType, key, val []byte) []byte {
@@ -194,6 +198,12 @@ func (tc *tinycask) replayFromDisk() error {
 			return ErrChecksumFailed
 		}
 
+		if block.Type == DELETE {
+			delete(keydir, block.Key)
+			tc.offset += recordSize
+			continue
+		}
+
 		keydir[block.Key] = Entry{
 			FileID:       tc.dir,
 			RecordOffset: tc.offset,
@@ -296,12 +306,38 @@ func (tc *tinycask) Get(key string) ([]byte, error) {
 func (tc *tinycask) Delete(key string) error {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+
+	if key == "" {
+		return ErrEmptyKey
+	}
+	if tc.broken {
+		return ErrCorrupted
+	}
+	if _, found := tc.keydir[key]; !found {
+		return nil // no-op, skip tombstone
+	}
 	if _, err := tc.appendLocked(key, nil, DELETE); err != nil {
 		return err
 	}
 	delete(tc.keydir, key)
 	return nil
 }
-func (tc *tinycask) Keys() iter.Seq[string]                  { return nil }
+
+func (tc *tinycask) Keys() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tc.mu.RLock()
+		keys := make([]string, 0, len(tc.keydir))
+		for k := range tc.keydir {
+			keys = append(keys, k)
+		}
+		tc.mu.RUnlock()
+		for _, k := range keys {
+			if !yield(k) {
+				return
+			}
+		}
+	}
+}
+
 func (tc *tinycask) Fold(fn func(string, []byte) bool) error { return nil }
 func (tc *tinycask) Close() error                            { return tc.f.Close() }
