@@ -115,6 +115,114 @@ func TestGet_BrokenRejected(t *testing.T) {
 	require.ErrorIs(t, err, ErrCorrupted)
 }
 
+// Reopening a populated file must rebuild the keydir from disk so reads see the
+// data written by the previous instance.
+func TestReplay_ReopenSeesData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("a", []byte("alpha")))
+	require.NoError(t, db1.Put("b", []byte("bravo")))
+	require.NoError(t, db1.Close())
+
+	db2, err := Open(path)
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.Get("a")
+	require.NoError(t, err, "Get a after replay")
+	require.Equal(t, []byte("alpha"), got)
+
+	got, err = db2.Get("b")
+	require.NoError(t, err, "Get b after replay")
+	require.Equal(t, []byte("bravo"), got)
+}
+
+// Replay must apply records in order so the last write to a key wins.
+func TestReplay_OverwriteLatestWins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("k", []byte("v1")))
+	require.NoError(t, db1.Put("k", []byte("v2")))
+	require.NoError(t, db1.Close())
+
+	db2, err := Open(path)
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.Get("k")
+	require.NoError(t, err, "Get after replay")
+	require.Equal(t, []byte("v2"), got, "latest write must win after replay")
+}
+
+// After replay, tc.offset must point at end of file so new writes append past
+// the replayed records instead of overwriting them.
+func TestReplay_OffsetContinues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("a", []byte("alpha")))
+	require.NoError(t, db1.Close())
+
+	db2, err := Open(path)
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	require.NoError(t, db2.Put("b", []byte("bravo")), "Put after replay")
+
+	got, err := db2.Get("a")
+	require.NoError(t, err, "old key still readable")
+	require.Equal(t, []byte("alpha"), got)
+
+	got, err = db2.Get("b")
+	require.NoError(t, err, "new key readable")
+	require.Equal(t, []byte("bravo"), got)
+}
+
+// Opening an empty file must succeed with an empty keydir, not error on EOF.
+func TestReplay_EmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db, err := Open(path)
+	require.NoError(t, err, "Open empty file")
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Get("missing")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+}
+
+// A corrupt record on disk must fail replay with a checksum error, not load
+// silent bad data into the keydir.
+func TestReplay_CorruptedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.data")
+
+	db1, err := Open(path)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("k", []byte("value")))
+	require.NoError(t, db1.Close())
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	last := info.Size() - 1
+
+	fd, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	require.NoError(t, err)
+	one := make([]byte, 1)
+	_, err = fd.ReadAt(one, last)
+	require.NoError(t, err)
+	one[0] ^= 0xFF
+	_, err = fd.WriteAt(one, last)
+	require.NoError(t, err)
+	require.NoError(t, fd.Close())
+
+	_, err = Open(path)
+	require.ErrorIs(t, err, ErrChecksumFailed)
+}
+
 // Corrupting the on-disk record must surface as a checksum failure on Get,
 // not silent bad data.
 func TestGet_CorruptedRecord(t *testing.T) {
