@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,15 +10,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newDB returns a fresh store backed by an isolated temp file. It returns the
-// concrete *tinycask for the few tests that need white-box access (broken, dir).
+// newDB returns a fresh store backed by an isolated temp dir. It returns the
+// concrete *tinycask for the few tests that need white-box access (broken).
 func newDB(t *testing.T) *tinycask {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "test.data")
-	db, err := Open(path)
+	db, _ := newDBDir(t)
+	return db
+}
+
+// newDBDir is newDB but also returns the backing directory, for tests that must
+// reach the on-disk segment file directly (corruption tests).
+func newDBDir(t *testing.T) (*tinycask, string) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := Open(dir)
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = db.Close() })
-	return db.(*tinycask)
+	return db.(*tinycask), dir
+}
+
+// segPath returns the path to the first segment file inside dir.
+func segPath(dir string) string {
+	return filepath.Join(dir, fmt.Sprintf(filePrefix, 1))
 }
 
 // Happy path through the storage layer: write -> keydir -> ReadAt -> decode.
@@ -118,15 +132,15 @@ func TestGet_BrokenRejected(t *testing.T) {
 // Reopening a populated file must rebuild the keydir from disk so reads see the
 // data written by the previous instance.
 func TestReplay_ReopenSeesData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("a", []byte("alpha")))
 	require.NoError(t, db1.Put("b", []byte("bravo")))
 	require.NoError(t, db1.Close())
 
-	db2, err := Open(path)
+	db2, err := Open(dir)
 	require.NoError(t, err, "Open #2")
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -141,15 +155,15 @@ func TestReplay_ReopenSeesData(t *testing.T) {
 
 // Replay must apply records in order so the last write to a key wins.
 func TestReplay_OverwriteLatestWins(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("k", []byte("v1")))
 	require.NoError(t, db1.Put("k", []byte("v2")))
 	require.NoError(t, db1.Close())
 
-	db2, err := Open(path)
+	db2, err := Open(dir)
 	require.NoError(t, err, "Open #2")
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -161,14 +175,14 @@ func TestReplay_OverwriteLatestWins(t *testing.T) {
 // After replay, tc.offset must point at end of file so new writes append past
 // the replayed records instead of overwriting them.
 func TestReplay_OffsetContinues(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("a", []byte("alpha")))
 	require.NoError(t, db1.Close())
 
-	db2, err := Open(path)
+	db2, err := Open(dir)
 	require.NoError(t, err, "Open #2")
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -185,9 +199,9 @@ func TestReplay_OffsetContinues(t *testing.T) {
 
 // Opening an empty file must succeed with an empty keydir, not error on EOF.
 func TestReplay_EmptyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db, err := Open(path)
+	db, err := Open(dir)
 	require.NoError(t, err, "Open empty file")
 	t.Cleanup(func() { _ = db.Close() })
 
@@ -198,18 +212,19 @@ func TestReplay_EmptyFile(t *testing.T) {
 // A corrupt record on disk must fail replay with a checksum error, not load
 // silent bad data into the keydir.
 func TestReplay_CorruptedRecord(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("k", []byte("value")))
 	require.NoError(t, db1.Close())
 
-	info, err := os.Stat(path)
+	seg := segPath(dir)
+	info, err := os.Stat(seg)
 	require.NoError(t, err)
 	last := info.Size() - 1
 
-	fd, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	fd, err := os.OpenFile(seg, os.O_RDWR, 0o644)
 	require.NoError(t, err)
 	one := make([]byte, 1)
 	_, err = fd.ReadAt(one, last)
@@ -219,7 +234,7 @@ func TestReplay_CorruptedRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, fd.Close())
 
-	_, err = Open(path)
+	_, err = Open(dir)
 	require.ErrorIs(t, err, ErrChecksumFailed)
 }
 
@@ -268,15 +283,15 @@ func TestDelete_ThenPut_Resurrects(t *testing.T) {
 
 // Replay must drop a key whose last record is a tombstone.
 func TestReplay_DeleteTombstone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("k", []byte("v")))
 	require.NoError(t, db1.Delete("k"))
 	require.NoError(t, db1.Close())
 
-	db2, err := Open(path)
+	db2, err := Open(dir)
 	require.NoError(t, err, "Open #2")
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -286,16 +301,16 @@ func TestReplay_DeleteTombstone(t *testing.T) {
 
 // Put after delete must survive replay: last write wins across a tombstone.
 func TestReplay_DeleteThenPut(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.data")
+	dir := t.TempDir()
 
-	db1, err := Open(path)
+	db1, err := Open(dir)
 	require.NoError(t, err, "Open #1")
 	require.NoError(t, db1.Put("k", []byte("v1")))
 	require.NoError(t, db1.Delete("k"))
 	require.NoError(t, db1.Put("k", []byte("v2")))
 	require.NoError(t, db1.Close())
 
-	db2, err := Open(path)
+	db2, err := Open(dir)
 	require.NoError(t, err, "Open #2")
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -397,14 +412,15 @@ func TestFold_BrokenRejected(t *testing.T) {
 // A corrupt on-disk record must surface as an error during Fold, not be
 // silently skipped.
 func TestFold_CorruptedRecord(t *testing.T) {
-	db := newDB(t)
+	db, dir := newDBDir(t)
 	require.NoError(t, db.Put("k", []byte("value")))
 
-	info, err := os.Stat(db.dir)
+	seg := segPath(dir)
+	info, err := os.Stat(seg)
 	require.NoError(t, err)
 	last := info.Size() - 1
 
-	fd, err := os.OpenFile(db.dir, os.O_RDWR, 0o644)
+	fd, err := os.OpenFile(seg, os.O_RDWR, 0o644)
 	require.NoError(t, err)
 	one := make([]byte, 1)
 	_, err = fd.ReadAt(one, last)
@@ -421,16 +437,17 @@ func TestFold_CorruptedRecord(t *testing.T) {
 // Corrupting the on-disk record must surface as a checksum failure on Get,
 // not silent bad data.
 func TestGet_CorruptedRecord(t *testing.T) {
-	db := newDB(t)
+	db, dir := newDBDir(t)
 	require.NoError(t, db.Put("k", []byte("value")))
 
 	// Flip the last byte (inside the value region) via a separate fd so the
 	// keydir still points at the now-corrupt record.
-	info, err := os.Stat(db.dir)
+	seg := segPath(dir)
+	info, err := os.Stat(seg)
 	require.NoError(t, err)
 	last := info.Size() - 1
 
-	fd, err := os.OpenFile(db.dir, os.O_RDWR, 0o644)
+	fd, err := os.OpenFile(seg, os.O_RDWR, 0o644)
 	require.NoError(t, err)
 	one := make([]byte, 1)
 	_, err = fd.ReadAt(one, last)
