@@ -304,6 +304,120 @@ func TestReplay_DeleteThenPut(t *testing.T) {
 	require.Equal(t, []byte("v2"), got)
 }
 
+// Fold must visit every live key with its current value.
+func TestFold_VisitsAll(t *testing.T) {
+	db := newDB(t)
+
+	want := map[string][]byte{
+		"a": []byte("alpha"),
+		"b": []byte("bravo"),
+		"c": []byte("charlie"),
+	}
+	for k, v := range want {
+		require.NoError(t, db.Put(k, v))
+	}
+
+	got := map[string][]byte{}
+	err := db.Fold(func(k string, v []byte) bool {
+		got[k] = append([]byte(nil), v...) // copy: v may alias internal buffers
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// Returning false from fn stops iteration early.
+func TestFold_StopEarly(t *testing.T) {
+	db := newDB(t)
+	for _, k := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, db.Put(k, []byte(k)))
+	}
+
+	calls := 0
+	err := db.Fold(func(k string, v []byte) bool {
+		calls++
+		return false // stop after the first
+	})
+	require.NoError(t, err, "early stop is not an error")
+	require.Equal(t, 1, calls, "fn must be called exactly once")
+}
+
+// Deleted keys must not be visited.
+func TestFold_SkipsDeleted(t *testing.T) {
+	db := newDB(t)
+	require.NoError(t, db.Put("keep", []byte("v")))
+	require.NoError(t, db.Put("gone", []byte("v")))
+	require.NoError(t, db.Delete("gone"))
+
+	var seen []string
+	err := db.Fold(func(k string, v []byte) bool {
+		seen = append(seen, k)
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"keep"}, seen)
+}
+
+// Fold returns the latest value after overwrite.
+func TestFold_LatestValue(t *testing.T) {
+	db := newDB(t)
+	require.NoError(t, db.Put("k", []byte("v1")))
+	require.NoError(t, db.Put("k", []byte("v2")))
+
+	var got []byte
+	err := db.Fold(func(k string, v []byte) bool {
+		got = append([]byte(nil), v...)
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), got)
+}
+
+// Fold on an empty store visits nothing and succeeds.
+func TestFold_Empty(t *testing.T) {
+	db := newDB(t)
+
+	calls := 0
+	err := db.Fold(func(k string, v []byte) bool {
+		calls++
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, calls)
+}
+
+func TestFold_BrokenRejected(t *testing.T) {
+	db := newDB(t)
+	db.broken = true
+
+	err := db.Fold(func(k string, v []byte) bool { return true })
+	require.ErrorIs(t, err, ErrCorrupted)
+}
+
+// A corrupt on-disk record must surface as an error during Fold, not be
+// silently skipped.
+func TestFold_CorruptedRecord(t *testing.T) {
+	db := newDB(t)
+	require.NoError(t, db.Put("k", []byte("value")))
+
+	info, err := os.Stat(db.dir)
+	require.NoError(t, err)
+	last := info.Size() - 1
+
+	fd, err := os.OpenFile(db.dir, os.O_RDWR, 0o644)
+	require.NoError(t, err)
+	one := make([]byte, 1)
+	_, err = fd.ReadAt(one, last)
+	require.NoError(t, err)
+	one[0] ^= 0xFF
+	_, err = fd.WriteAt(one, last)
+	require.NoError(t, err)
+	require.NoError(t, fd.Close())
+
+	err = db.Fold(func(k string, v []byte) bool { return true })
+	require.Error(t, err, "corrupt record must fail Fold")
+}
+
 // Corrupting the on-disk record must surface as a checksum failure on Get,
 // not silent bad data.
 func TestGet_CorruptedRecord(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"sync"
@@ -55,6 +56,10 @@ func main() {
 	for k := range tc.Keys() {
 		log.Print(k)
 	}
+
+	// tc.Fold(func(key string, val []byte) bool {
+	//
+	// })
 }
 
 func encode(epoch int64, typ OpType, key, val []byte) []byte {
@@ -275,6 +280,18 @@ func (tc *tinycask) Put(key string, val []byte) error {
 	return nil
 }
 
+func (tc *tinycask) readVal(e Entry) ([]byte, error) {
+	buf := make([]byte, e.RecordSize)
+	if _, err := tc.f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
+		return nil, err
+	}
+	block, err := decode(buf)
+	if err != nil {
+		return nil, ErrChecksumFailed
+	}
+	return block.Value, nil
+}
+
 func (tc *tinycask) Get(key string) ([]byte, error) {
 	if tc.broken {
 		return nil, ErrCorrupted
@@ -291,16 +308,7 @@ func (tc *tinycask) Get(key string) ([]byte, error) {
 		return nil, ErrKeyNotFound
 	}
 
-	buf := make([]byte, e.RecordSize)
-	if _, err := tc.f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
-		return nil, err
-	}
-	block, err := decode(buf)
-	if err != nil {
-		return nil, ErrChecksumFailed
-	}
-
-	return block.Value, nil
+	return tc.readVal(e)
 }
 
 func (tc *tinycask) Delete(key string) error {
@@ -339,5 +347,24 @@ func (tc *tinycask) Keys() iter.Seq[string] {
 	}
 }
 
-func (tc *tinycask) Fold(fn func(string, []byte) bool) error { return nil }
-func (tc *tinycask) Close() error                            { return tc.f.Close() }
+func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
+	if tc.broken {
+		return ErrCorrupted
+	}
+
+	tc.mu.RLock()
+	snapshot := maps.Clone(tc.keydir)
+	tc.mu.RUnlock()
+
+	for k, v := range snapshot {
+		val, err := tc.readVal(v)
+		if err != nil {
+			return fmt.Errorf("fold: read key %q: %w", k, err)
+		}
+		if !fn(k, val) {
+			return nil
+		}
+	}
+	return nil
+}
+func (tc *tinycask) Close() error { return tc.f.Close() }
