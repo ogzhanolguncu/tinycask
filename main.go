@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -61,6 +62,15 @@ func main() {
 	}
 }
 
+type Block struct {
+	Epoch     int64
+	Type      OpType
+	KeySize   uint32
+	ValueSize uint32
+	Key       string
+	Value     []byte
+}
+
 func encode(epoch int64, typ OpType, key, val []byte) []byte {
 	contract.Require(len(key) > 0, "key must not be empty")
 	contract.Require(len(key) <= math.MaxUint32, "key too large: %d bytes (max %d)", len(key), math.MaxUint32)
@@ -77,15 +87,6 @@ func encode(epoch int64, typ OpType, key, val []byte) []byte {
 	binary.LittleEndian.PutUint32(buf[offCRC:offCRC+crcSize], crc32.ChecksumIEEE(buf[offEpoch:]))
 
 	return buf
-}
-
-type Block struct {
-	Epoch     int64
-	Type      OpType
-	KeySize   uint32
-	ValueSize uint32
-	Key       string
-	Value     []byte
 }
 
 func decode(data []byte) (Block, error) {
@@ -127,6 +128,7 @@ var (
 	ErrValueTooLarge  = errors.New("tinycask: value too large")
 	ErrEmptyKey       = errors.New("tinycask: empty key")
 	ErrCorrupted      = errors.New("tinycask: data corrupted")
+	ErrSegmentMissing = errors.New("tinycask: segment not found")
 )
 
 type Tinycask interface {
@@ -147,27 +149,25 @@ type Entry struct {
 }
 
 type tinycask struct {
-	files   map[string]*os.File
-	activef string
-	keydir  map[string]Entry
-	mu      *sync.RWMutex
-	offset  uint32
-	broken  bool
+	segments map[string]*Segment
+	active   *Segment
+	keydir   map[string]Entry
+	mu       *sync.RWMutex
+	broken   bool
 }
 
 func Open(dir string) (Tinycask, error) {
-	segments, err := loadSegments(dir)
+	segments, active, err := loadSegments(dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load segments: %w", err)
 	}
 
 	tc := &tinycask{
-		keydir:  make(map[string]Entry),
-		offset:  0,
-		broken:  false,
-		mu:      &sync.RWMutex{},
-		files:   segments.files,
-		activef: segments.activef,
+		keydir:   make(map[string]Entry),
+		broken:   false,
+		mu:       &sync.RWMutex{},
+		segments: segments,
+		active:   active,
 	}
 	err = tc.replayFromDisk()
 	if err != nil {
@@ -176,88 +176,138 @@ func Open(dir string) (Tinycask, error) {
 	return tc, nil
 }
 
-type Segments struct {
-	files   map[string]*os.File
-	activef string
+type Segment struct {
+	id     string
+	offset uint32
+	f      *os.File
 }
 
-func loadSegments(dir string) (Segments, error) {
+func loadSegments(dir string) (map[string]*Segment, *Segment, error) {
+	var active *Segment
+	var activeID string
+
+	// os.ReadDir returns entries sorted by filename. filePrefix is zero-padded
+	// fixed width, so lexical order == numeric order: the last entry is the
+	// highest id and therefore the active (writable) segment.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return Segments{}, fmt.Errorf("cannot read dir %s: %w", dir, err)
+		return nil, active, fmt.Errorf("cannot read dir %s: %w", dir, err)
 	}
 
-	segments := Segments{
-		files: make(map[string]*os.File),
-	}
+	segments := make(map[string]*Segment)
 
 	if len(entries) == 0 {
 		fileName := fmt.Sprintf(filePrefix, 1)
 		f, err := os.OpenFile(filepath.Join(dir, fileName), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 		if err != nil {
-			return Segments{}, fmt.Errorf("cannot open file %s: %w", fileName, err)
+			return nil, active, fmt.Errorf("cannot open file %s: %w", fileName, err)
 		}
-		segments.files[fileName] = f
-		segments.activef = fileName
+
+		seg := &Segment{
+			f:      f,
+			id:     fileName,
+			offset: 0,
+		}
+
+		segments[fileName] = seg
+		active = seg
 	} else {
-		for _, e := range entries {
-			f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+		for i, e := range entries {
+			isLast := i == len(entries)-1
+			var f *os.File
+			if isLast {
+				f, err = os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+				if err != nil {
+					log.Printf("cannot open file %s: %v", e.Name(), err)
+					continue
+				}
+			} else {
+				f, err = os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY, 0o644)
+				if err != nil {
+					log.Printf("cannot open file %s: %v", e.Name(), err)
+					continue
+				}
+
+			}
+
+			info, err := f.Stat()
 			if err != nil {
-				log.Printf("cannot open file %s: %v", e.Name(), err)
+				log.Printf("cannot stat file %s: %v", e.Name(), err)
 				continue
 			}
-			segments.files[e.Name()] = f
-			segments.activef = e.Name()
+
+			segment := &Segment{
+				f:      f,
+				id:     e.Name(),
+				offset: uint32(info.Size()),
+			}
+
+			segments[e.Name()] = segment
+
+			if isLast {
+				activeID = segment.id
+			}
 		}
+		active = segments[activeID]
 	}
 
-	return segments, nil
+	return segments, active, nil
 }
 
 func (tc *tinycask) replayFromDisk() error {
 	keydir := make(map[string]Entry)
-	f, found := tc.files[tc.activef]
-	if !found {
-		return fmt.Errorf("active file not found %s", tc.activef)
-	}
 
-	for {
-		buf := make([]byte, Header)
-		if _, err := f.ReadAt(buf, int64(tc.offset)); err != nil {
-			if errors.Is(err, io.EOF) {
-				break // EOF
+	// Oldest -> newest so later writes overwrite earlier ones per key.
+	// filePrefix is zero-padded fixed width, so lexical order == numeric order.
+	ids := slices.Sorted(maps.Keys(tc.segments))
+
+	for _, id := range ids {
+		seg := tc.segments[id]
+		var off uint32
+
+		for {
+			buf := make([]byte, Header)
+			if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
+				if errors.Is(err, io.EOF) {
+					break // EOF
+				}
+				return err
 			}
-			return err
+
+			keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
+			valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
+
+			recordSize := Header + keySize + valSize
+			record := make([]byte, recordSize)
+
+			if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
+				return err
+			}
+			block, err := decode(record)
+			if err != nil {
+				return ErrChecksumFailed
+			}
+
+			if block.Type == DELETE {
+				delete(keydir, block.Key)
+				off += recordSize
+				continue
+			}
+
+			keydir[block.Key] = Entry{
+				FileID:       seg.id,
+				RecordOffset: off,
+				RecordSize:   recordSize,
+				ValueSize:    block.ValueSize,
+				Epoch:        block.Epoch,
+			}
+			off += recordSize
 		}
 
-		keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
-		valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
-
-		recordSize := Header + keySize + valSize
-		record := make([]byte, recordSize)
-
-		if _, err := f.ReadAt(record, int64(tc.offset)); err != nil {
-			return err
+		// Active segment's cursor = end of file; that's where the next append lands.
+		if id == tc.active.id {
+			tc.active.offset = off
 		}
-		block, err := decode(record)
-		if err != nil {
-			return ErrChecksumFailed
-		}
-
-		if block.Type == DELETE {
-			delete(keydir, block.Key)
-			tc.offset += recordSize
-			continue
-		}
-
-		keydir[block.Key] = Entry{
-			FileID:       tc.activef,
-			RecordOffset: tc.offset,
-			RecordSize:   recordSize,
-			ValueSize:    block.ValueSize,
-			Epoch:        block.Epoch,
-		}
-		tc.offset += recordSize
 	}
 
 	tc.keydir = keydir
@@ -278,18 +328,15 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	if len(val) > math.MaxUint32 {
 		return Entry{}, fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
 	}
-	f, found := tc.files[tc.activef]
-	if !found {
-		return Entry{}, fmt.Errorf("active file not found %s", tc.activef)
-	}
+
 	now := time.Now().UnixMilli()
 
 	enc := encode(now, op, []byte(key), val)
-	n, err := f.Write(enc)
+	n, err := tc.active.f.Write(enc)
 	if err != nil {
 		// remove the partial record so file length == t.offset again
 		if n > 0 {
-			if terr := f.Truncate(int64(tc.offset)); terr != nil {
+			if terr := tc.active.f.Truncate(int64(tc.active.offset)); terr != nil {
 				tc.broken = true // can't recover; refuse further writes to this file
 				return Entry{}, fmt.Errorf("truncate after partial write: %v: %w", terr, ErrCorrupted)
 			}
@@ -301,14 +348,14 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	recordSize := Header + uint32(len(key)) + valSize
 
 	entry := Entry{
-		FileID:       tc.activef,
+		FileID:       tc.active.id,
 		ValueSize:    valSize,
 		RecordSize:   recordSize,
-		RecordOffset: tc.offset,
+		RecordOffset: tc.active.offset,
 		Epoch:        now,
 	}
 
-	tc.offset += recordSize
+	tc.active.offset += recordSize
 
 	return entry, nil
 }
@@ -325,13 +372,12 @@ func (tc *tinycask) Put(key string, val []byte) error {
 }
 
 func (tc *tinycask) readVal(e Entry) ([]byte, error) {
-	f, found := tc.files[e.FileID]
-	if !found {
-		return nil, fmt.Errorf("segment file not found %s", e.FileID)
-	}
-
 	buf := make([]byte, e.RecordSize)
-	if _, err := f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
+	seg, ok := tc.segments[e.FileID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrSegmentMissing, e.FileID)
+	}
+	if _, err := seg.f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
 		return nil, err
 	}
 	block, err := decode(buf)
@@ -418,10 +464,5 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 }
 
 func (tc *tinycask) Close() error {
-	f, found := tc.files[tc.activef]
-	if !found {
-		return fmt.Errorf("active file not found %s", tc.activef)
-	}
-
-	return f.Close()
+	return tc.active.f.Close()
 }
