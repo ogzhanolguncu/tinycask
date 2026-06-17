@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -154,9 +156,46 @@ type tinycask struct {
 	keydir   map[string]Entry
 	mu       *sync.RWMutex
 	broken   bool
+	opts     options
+	done     chan struct{}
+	dOnce    sync.Once
+	wg       sync.WaitGroup
 }
 
-func Open(dir string) (Tinycask, error) {
+type StratKind int
+
+const (
+	OSync StratKind = iota
+	Interval
+	None
+)
+
+type Strat struct {
+	Kind       StratKind
+	IntervalMs int
+}
+
+type options struct {
+	SyncOption Strat
+}
+
+type Option func(*options)
+
+func WithSyncStrat(s Strat) Option {
+	return func(opts *options) {
+		opts.SyncOption = s
+	}
+}
+
+func Open(dir string, opts ...Option) (Tinycask, error) {
+	o := options{
+		SyncOption: Strat{Kind: None},
+	}
+
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	segments, active, err := loadSegments(dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load segments: %w", err)
@@ -168,10 +207,30 @@ func Open(dir string) (Tinycask, error) {
 		mu:       &sync.RWMutex{},
 		segments: segments,
 		activeID: active,
+		opts:     o,
+		done:     make(chan struct{}),
 	}
 	err = tc.replayFromDisk()
 	if err != nil {
 		return nil, fmt.Errorf("replay from disk failed for %s: %w", dir, err)
+	}
+
+	if tc.opts.SyncOption.Kind == Interval {
+		contract.Require(o.SyncOption.IntervalMs > 0, "sync option interval must be greater than 0")
+		ticker := time.NewTicker(time.Duration(o.SyncOption.IntervalMs) * time.Millisecond)
+		tc.wg.Go(func() {
+			defer ticker.Stop()
+			for {
+				select {
+				case <-tc.done:
+					return
+				case <-ticker.C:
+					if err := tc.activeSegment().f.Sync(); err != nil {
+						log.Printf("interval sync failed: %v", err)
+					}
+				}
+			}
+		})
 	}
 	return tc, nil
 }
@@ -199,6 +258,28 @@ func isSegmentFile(name string) bool {
 		}
 	}
 	return true
+}
+
+func generateNextSegFile(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("cannot read dir %s: %w", dir, err)
+	}
+	for i, e := range entries {
+		if e.IsDir() || !isSegmentFile(e.Name()) {
+			continue
+		}
+		isLast := i == len(entries)-1
+		if isLast {
+			s := strings.TrimSuffix(e.Name(), ".data")
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				log.Fatalf("Conversion failed: %v", err)
+			}
+			return fmt.Sprintf(filePrefix, n+1), nil
+		}
+	}
+	return "", nil
 }
 
 func loadSegments(dir string) (map[string]*Segment, string, error) {
@@ -380,6 +461,13 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 		return Entry{}, err
 	}
 
+	if tc.opts.SyncOption.Kind == OSync {
+		if err := tc.activeSegment().f.Sync(); err != nil {
+			tc.broken = true
+			return Entry{}, fmt.Errorf("%w: fsync failed, write not durable: %w", ErrCorrupted, err)
+		}
+	}
+
 	valSize := uint32(len(val))
 	recordSize := Header + uint32(len(key)) + valSize
 
@@ -403,6 +491,7 @@ func (tc *tinycask) Put(key string, val []byte) error {
 	if err != nil {
 		return err
 	}
+
 	tc.keydir[key] = entry
 	return nil
 }
@@ -501,8 +590,16 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 }
 
 func (tc *tinycask) Close() error {
+	tc.dOnce.Do(func() { close(tc.done) })
+	tc.wg.Wait()
 	var errs []error
 	for _, seg := range tc.segments {
+		if tc.opts.SyncOption.Kind == None {
+			if err := seg.f.Sync(); err != nil {
+				errs = append(errs, fmt.Errorf("sync segment %s: %w", seg.id, err))
+			}
+		}
+
 		if err := seg.f.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close segment %s: %w", seg.id, err))
 		}

@@ -460,3 +460,44 @@ func TestGet_CorruptedRecord(t *testing.T) {
 	_, err = db.Get("k")
 	require.ErrorIs(t, err, ErrChecksumFailed)
 }
+
+// Close must be idempotent: dOnce guards close(done) and the fds are closed
+// once. A second Close should not panic (double close(done)) or double-close fds.
+func TestClose_DoubleClose(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithSyncStrat(Strat{Kind: Interval, IntervalMs: 5}))
+	require.NoError(t, err, "Open")
+
+	require.NoError(t, db.Put("k", []byte("v")), "Put")
+
+	require.NotPanics(t, func() {
+		_ = db.Close()
+		_ = db.Close()
+	}, "second Close must not panic")
+}
+
+// The interval-sync goroutine touches activeSegment().f.Sync() while Put writes
+// to the same fd. Run with -race: Close must wg.Wait() the goroutine before
+// closing the fds, otherwise the ticker can Sync a closed file (or race a write).
+func TestInterval_ConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	// 1ms interval => ticker fires repeatedly during the write loop.
+	db, err := Open(dir, WithSyncStrat(Strat{Kind: Interval, IntervalMs: 1}))
+	require.NoError(t, err, "Open")
+
+	for i := range 500 {
+		key := fmt.Sprintf("k%d", i)
+		require.NoError(t, db.Put(key, []byte("value")), "Put")
+	}
+
+	// Close while the ticker is live; wg.Wait() must drain the goroutine before
+	// the fd-close loop runs.
+	require.NoError(t, db.Close(), "Close")
+
+	got, err := Open(dir)
+	require.NoError(t, err, "reopen")
+	v, err := got.Get("k499")
+	require.NoError(t, err, "Get after reopen")
+	require.Equal(t, []byte("value"), v)
+	require.NoError(t, got.Close())
+}
