@@ -8,7 +8,6 @@ import (
 	"iter"
 	"log"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,6 +50,7 @@ type Entry struct {
 }
 
 type tinycask struct {
+	dir      string
 	segments map[string]*Segment
 	activeID string
 	keydir   map[string]Entry
@@ -63,12 +63,12 @@ type tinycask struct {
 }
 
 func Open(dir string, opts ...Option) (Tinycask, error) {
-	o := options{
-		SyncOption: Strat{Kind: None},
+	if dir == "" {
+		return nil, fmt.Errorf("open: dir must not be empty")
 	}
-
-	for _, opt := range opts {
-		opt(&o)
+	o, err := newOptions(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("open %q: %w", dir, err)
 	}
 
 	segments, active, err := loadSegments(dir)
@@ -77,6 +77,7 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 	}
 
 	tc := &tinycask{
+		dir:      dir,
 		keydir:   make(map[string]Entry),
 		broken:   false,
 		mu:       &sync.RWMutex{},
@@ -135,29 +136,13 @@ func isSegmentFile(name string) bool {
 	return true
 }
 
-func generateNextSegFileName(dir string) (string, error) {
-	entries, err := os.ReadDir(dir)
+func generateNextSegFileName(activeSeg string) (string, error) {
+	s := strings.TrimSuffix(activeSeg, ".data")
+	n, err := strconv.Atoi(s)
 	if err != nil {
-		return "", fmt.Errorf("cannot read dir %s: %w", dir, err)
+		return "", fmt.Errorf("failed to convert segment name to int: %w", err)
 	}
-
-	dataFiles := getDataFiles(entries)
-
-	if len(dataFiles) == 0 {
-		return fmt.Sprintf(filePrefix, 1), nil
-	}
-	for i, e := range dataFiles {
-		isLast := i == len(dataFiles)-1
-		if isLast {
-			s := strings.TrimSuffix(e, ".data")
-			n, err := strconv.Atoi(s)
-			if err != nil {
-				log.Fatalf("Conversion failed: %v", err)
-			}
-			return fmt.Sprintf(filePrefix, n+1), nil
-		}
-	}
-	return "", nil
+	return fmt.Sprintf(filePrefix, n+1), nil
 }
 
 func getDataFiles(entries []os.DirEntry) []string {
@@ -319,11 +304,43 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	if key == "" {
 		return Entry{}, ErrEmptyKey
 	}
-	if len(key) > math.MaxUint32 {
+	if len(key) > int(maxKeySize) {
 		return Entry{}, fmt.Errorf("key length %d exceeds maximum: %w", len(key), ErrKeyTooLarge)
 	}
-	if len(val) > math.MaxUint32 {
+	if len(val) > int(maxValueSize) {
 		return Entry{}, fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
+	}
+
+	if Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.ThresholdOption) {
+		nextFile, err := generateNextSegFileName(tc.activeID)
+		if err != nil {
+			return Entry{}, fmt.Errorf("failed to generate new file for rotation: %w", err)
+		}
+
+		dir, err := os.Open(tc.dir)
+		if err != nil {
+			return Entry{}, fmt.Errorf("failed to open dir: %w", err)
+		}
+
+		f, err := os.OpenFile(filepath.Join(tc.dir, nextFile), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+		if err != nil {
+			return Entry{}, fmt.Errorf("failed to rotate: %w", err)
+		}
+
+		if err := dir.Sync(); err != nil {
+			return Entry{}, fmt.Errorf("sync segment %s: %w", tc.dir, err)
+		}
+		err = dir.Close()
+		if err != nil {
+			return Entry{}, fmt.Errorf("dir close failed: %w", err)
+		}
+
+		tc.activeID = nextFile
+		tc.segments[nextFile] = &Segment{
+			id:     nextFile,
+			offset: 0,
+			f:      f,
+		}
 	}
 
 	now := time.Now().UnixMilli()

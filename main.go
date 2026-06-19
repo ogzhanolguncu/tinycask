@@ -5,10 +5,21 @@ import (
 )
 
 func main() {
-	tc, _ := Open("data")
+	tc, err := Open("data", WithThresholdOf(2<<20))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	for k := range tc.Keys() {
 		log.Print(k)
 	}
-	test, _ := generateNextSegFileName("data")
-	log.Print(test)
+
+	// val1 := make([]byte, 1<<20)
+	// val2 := make([]byte, 1<<20)
+	//
+	// key1 := "hohoho"
+	// key2 := "heheh"
+	//
+	// tc.Put(key1, val1)
+	// tc.Put(key2, val2)
 }

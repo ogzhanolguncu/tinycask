@@ -461,6 +461,73 @@ func TestGet_CorruptedRecord(t *testing.T) {
 	require.ErrorIs(t, err, ErrChecksumFailed)
 }
 
+// --- Rotation ---
+
+func bigVal() []byte { return bytes.Repeat([]byte("v"), int(maxValueSize)) }
+
+func countSegs(t *testing.T, dir string) int {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(dir, "*.data"))
+	require.NoError(t, err)
+	return len(m)
+}
+
+// A single sub-threshold write must not rotate: one record fits one segment.
+func TestRotate_NoRotationUnderThreshold(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	require.NoError(t, db.Put("k", bigVal()))
+	require.Equal(t, 1, countSegs(t, dir), "sub-threshold write must stay in one segment")
+}
+
+// Crossing the threshold opens a new segment, advances activeID, and keeps the
+// pre-rotation key readable from the now-inactive segment.
+func TestRotate_CrossThreshold(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+	tc := db.(*tinycask)
+
+	require.NoError(t, db.Put("a", bigVal()))
+	first := tc.activeID
+	require.NoError(t, db.Put("b", bigVal())) // would exceed threshold -> rotate
+
+	require.NotEqual(t, first, tc.activeID, "second write must rotate to a new segment")
+	require.Equal(t, 2, countSegs(t, dir), "rotation must create a second segment file")
+
+	for _, k := range []string{"a", "b"} {
+		v, err := db.Get(k)
+		require.NoError(t, err, "Get %q across segments", k)
+		require.True(t, bytes.Equal(bigVal(), v), "value for %q", k)
+	}
+}
+
+// Reopen must replay every segment in order so keys written before and after a
+// rotation are both visible after restart.
+func TestRotate_ReplayMultiSegment(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db.Put("a", bigVal()))
+	require.NoError(t, db.Put("b", bigVal())) // rotates
+	require.NoError(t, db.Close())
+	require.Equal(t, 2, countSegs(t, dir), "precondition: two segments on disk")
+
+	db2, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open #2")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	for _, k := range []string{"a", "b"} {
+		v, err := db2.Get(k)
+		require.NoError(t, err, "Get %q after multi-segment replay", k)
+		require.True(t, bytes.Equal(bigVal(), v), "value for %q", k)
+	}
+}
+
 // Close must be idempotent: dOnce guards close(done) and the fds are closed
 // once. A second Close should not panic (double close(done)) or double-close fds.
 func TestClose_DoubleClose(t *testing.T) {
