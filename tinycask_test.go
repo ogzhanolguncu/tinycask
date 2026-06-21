@@ -568,3 +568,56 @@ func TestInterval_ConcurrentWrites(t *testing.T) {
 	require.Equal(t, []byte("value"), v)
 	require.NoError(t, got.Close())
 }
+
+// createSegment uses O_EXCL|O_CREATE, so a name that already exists on disk must
+// fail with a wrapped os.ErrExist rather than silently reopening (which would let
+// two writers share one active fd, or clobber an existing segment).
+func TestCreateSegment_AlreadyExists(t *testing.T) {
+	dir := t.TempDir()
+	name := fmt.Sprintf(filePrefix, 1)
+
+	seg, err := createSegment(dir, name)
+	require.NoError(t, err, "first create")
+	require.NoError(t, seg.f.Close())
+
+	_, err = createSegment(dir, name)
+	require.Error(t, err, "second create on existing name must fail")
+	require.ErrorIs(t, err, os.ErrExist, "must wrap os.ErrExist")
+	require.Contains(t, err.Error(), "already exists", "message names the collision")
+}
+
+// The EEXIST guard must not touch the existing file: O_EXCL means we never open
+// the fd, so prior segment bytes survive a failed create. Guards against data loss.
+func TestCreateSegment_ExistingDataUntouched(t *testing.T) {
+	dir := t.TempDir()
+	name := fmt.Sprintf(filePrefix, 1)
+	path := filepath.Join(dir, name)
+
+	want := []byte("existing segment bytes")
+	require.NoError(t, os.WriteFile(path, want, 0o644), "seed file")
+
+	_, err := createSegment(dir, name)
+	require.ErrorIs(t, err, os.ErrExist, "create over existing file must fail")
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err, "read seeded file")
+	require.Equal(t, want, got, "failed create must not truncate or modify the file")
+}
+
+// A non-colliding name takes the success path: empty segment, zero offset, id set,
+// and a live fd that accepts writes. Asserts the branch the EEXIST guard sits in.
+func TestCreateSegment_FreshNameSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	name := fmt.Sprintf(filePrefix, 7)
+
+	seg, err := createSegment(dir, name)
+	require.NoError(t, err, "create fresh")
+	t.Cleanup(func() { _ = seg.f.Close() })
+
+	require.Equal(t, name, seg.id, "id is the file name")
+	require.Equal(t, uint32(0), seg.offset, "fresh segment starts at offset 0")
+
+	n, err := seg.f.WriteString("ok")
+	require.NoError(t, err, "fd must be writable (O_RDWR)")
+	require.Equal(t, 2, n)
+}

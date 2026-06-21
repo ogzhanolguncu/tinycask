@@ -136,6 +136,9 @@ func isSegmentFile(name string) bool {
 	return true
 }
 
+// INVARIANT: keep the %09d zero-pad so lexical order == numeric order.
+// loadSegments (last ReadDir entry = active) and replayFromDisk (sorted keys =
+// oldest->newest) both depend on it; unpadded ids diverge past 10 segments.
 func generateNextSegFileName(activeSeg string) (string, error) {
 	if activeSeg == "" {
 		return fmt.Sprintf(filePrefix, 1), nil
@@ -170,8 +173,11 @@ func createSegment(dir, name string) (seg *Segment, err error) {
 		_ = d.Close()
 	}()
 
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_EXCL|os.O_CREATE, 0o644)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("segment %s already exists: %w", name, err)
+		}
 		return nil, fmt.Errorf("failed to open file for segment creation: %w", err)
 	}
 	defer func() {
@@ -225,22 +231,19 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 			if isLast {
 				f, err = os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 				if err != nil {
-					log.Printf("cannot open file %s: %v", name, err)
-					continue
+					return nil, "", fmt.Errorf("failed to open latest active file: %w", err)
 				}
 			} else {
 				f, err = os.OpenFile(filepath.Join(dir, name), os.O_RDONLY, 0o644)
 				if err != nil {
-					log.Printf("cannot open file %s: %v", name, err)
-					continue
+					return nil, "", fmt.Errorf("failed to open readonly segments: %w", err)
 				}
 
 			}
 
 			info, err := f.Stat()
 			if err != nil {
-				log.Printf("cannot stat file %s: %v", name, err)
-				continue
+				return nil, "", fmt.Errorf("cannot stat file: %w", err)
 			}
 
 			segment := &Segment{
