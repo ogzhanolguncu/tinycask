@@ -238,6 +238,65 @@ func TestReplay_CorruptedRecord(t *testing.T) {
 	require.ErrorIs(t, err, ErrChecksumFailed)
 }
 
+func TestReplay_TruncatedRecordBody_Dropped(t *testing.T) {
+	dir := t.TempDir()
+
+	db1, err := Open(dir)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("good", []byte("kept")))
+	require.NoError(t, db1.Put("tail", []byte("torn-value")))
+	require.NoError(t, db1.Close())
+
+	// Drop the final byte: "tail"'s header is intact but its body is one short,
+	// so the record ReadAt returns io.EOF.
+	seg := segPath(dir)
+	info, err := os.Stat(seg)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(seg, info.Size()-1), "truncate body")
+
+	db2, err := Open(dir)
+	require.NoError(t, err, "replay must not error on a torn trailing record")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.Get("good")
+	require.NoError(t, err, "complete record before the torn tail must survive")
+	require.Equal(t, []byte("kept"), got)
+
+	_, err = db2.Get("tail")
+	require.ErrorIs(t, err, ErrKeyNotFound, "torn trailing record must be dropped")
+
+	// Offset must sit at the end of the last good record, so a fresh write
+	// overwrites the torn bytes instead of stacking past them.
+	require.NoError(t, db2.Put("tail", []byte("rewritten")), "Put after replay")
+	got, err = db2.Get("tail")
+	require.NoError(t, err)
+	require.Equal(t, []byte("rewritten"), got)
+}
+
+func TestReplay_TruncatedHeader_Dropped(t *testing.T) {
+	dir := t.TempDir()
+
+	db1, err := Open(dir)
+	require.NoError(t, err, "Open #1")
+	require.NoError(t, db1.Put("good", []byte("kept")))
+	require.NoError(t, db1.Close())
+
+	// Append a few stray bytes (fewer than Header) after the complete record.
+	seg := segPath(dir)
+	info, err := os.Stat(seg)
+	require.NoError(t, err)
+	require.Less(t, 5, Header, "stray fragment must be shorter than a header")
+	require.NoError(t, os.Truncate(seg, info.Size()+5), "append partial header")
+
+	db2, err := Open(dir)
+	require.NoError(t, err, "replay must not error on a torn trailing header")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.Get("good")
+	require.NoError(t, err, "complete record before the torn header must survive")
+	require.Equal(t, []byte("kept"), got)
+}
+
 func TestDelete_ThenGet(t *testing.T) {
 	db := newDB(t)
 

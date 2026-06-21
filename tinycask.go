@@ -290,6 +290,9 @@ func (tc *tinycask) replayFromDisk() error {
 			record := make([]byte, recordSize)
 
 			if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
+				if errors.Is(err, io.EOF) {
+					break // EOF
+				}
 				return err
 			}
 			block, err := decode(record)
@@ -313,10 +316,12 @@ func (tc *tinycask) replayFromDisk() error {
 			off += recordSize
 		}
 
-		// Active segment's cursor = end of file; that's where the next append lands.
 		if id == tc.activeID {
 			segment := tc.activeSegment()
 			segment.offset = off
+			if err := segment.f.Truncate(int64(off)); err != nil {
+				return fmt.Errorf("truncate torn tail of %s: %w", segment.id, err)
+			}
 		}
 	}
 
