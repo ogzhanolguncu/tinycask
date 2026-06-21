@@ -137,6 +137,9 @@ func isSegmentFile(name string) bool {
 }
 
 func generateNextSegFileName(activeSeg string) (string, error) {
+	if activeSeg == "" {
+		return fmt.Sprintf(filePrefix, 1), nil
+	}
 	s := strings.TrimSuffix(activeSeg, ".data")
 	n, err := strconv.Atoi(s)
 	if err != nil {
@@ -158,6 +161,36 @@ func getDataFiles(entries []os.DirEntry) []string {
 	return dataFiles
 }
 
+func createSegment(dir, name string) (seg *Segment, err error) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open dir for segment creation: %w", err)
+	}
+	defer func() {
+		_ = d.Close()
+	}()
+
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file for segment creation: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+		}
+	}()
+
+	if err = d.Sync(); err != nil {
+		return nil, fmt.Errorf("sync segment %s: %w", dir, err)
+	}
+
+	return &Segment{
+		id:     name,
+		offset: 0,
+		f:      f,
+	}, nil
+}
+
 func loadSegments(dir string) (map[string]*Segment, string, error) {
 	var activeID string
 
@@ -173,16 +206,14 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 	segments := make(map[string]*Segment)
 
 	if len(dataFiles) == 0 {
-		fileName := fmt.Sprintf(filePrefix, 1)
-		f, err := os.OpenFile(filepath.Join(dir, fileName), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+		fileName, err := generateNextSegFileName("")
 		if err != nil {
-			return nil, "", fmt.Errorf("cannot open file %s: %w", fileName, err)
+			return nil, "", fmt.Errorf("failed to generate new file for rotation: %w", err)
 		}
 
-		seg := &Segment{
-			f:      f,
-			id:     fileName,
-			offset: 0,
+		seg, err := createSegment(dir, fileName)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to create segment for rotation: %w", err)
 		}
 
 		segments[fileName] = seg
@@ -312,35 +343,18 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	}
 
 	if Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.ThresholdOption) {
-		nextFile, err := generateNextSegFileName(tc.activeID)
+		fileName, err := generateNextSegFileName(tc.activeID)
 		if err != nil {
 			return Entry{}, fmt.Errorf("failed to generate new file for rotation: %w", err)
 		}
 
-		dir, err := os.Open(tc.dir)
+		seg, err := createSegment(tc.dir, fileName)
 		if err != nil {
-			return Entry{}, fmt.Errorf("failed to open dir: %w", err)
+			return Entry{}, fmt.Errorf("failed to create segment for rotation: %w", err)
 		}
 
-		f, err := os.OpenFile(filepath.Join(tc.dir, nextFile), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
-		if err != nil {
-			return Entry{}, fmt.Errorf("failed to rotate: %w", err)
-		}
-
-		if err := dir.Sync(); err != nil {
-			return Entry{}, fmt.Errorf("sync segment %s: %w", tc.dir, err)
-		}
-		err = dir.Close()
-		if err != nil {
-			return Entry{}, fmt.Errorf("dir close failed: %w", err)
-		}
-
-		tc.activeID = nextFile
-		tc.segments[nextFile] = &Segment{
-			id:     nextFile,
-			offset: 0,
-			f:      f,
-		}
+		tc.activeID = fileName
+		tc.segments[fileName] = seg
 	}
 
 	now := time.Now().UnixMilli()
