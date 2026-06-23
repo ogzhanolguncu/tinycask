@@ -100,3 +100,44 @@ func decode(data []byte) (Block, error) {
 
 	return block, nil
 }
+
+const (
+	offHintEpoch     = 0
+	offHintKeySize   = offHintEpoch + 8
+	offHintValueSize = offHintKeySize + 4
+	offHintRecordOff = offHintValueSize + 4
+	HintHeader       = offHintRecordOff + 4
+)
+
+func hintEncode(hint HintBlock, key []byte) []byte {
+	buf := make([]byte, HintHeader+len(key))
+	binary.LittleEndian.PutUint64(buf[offHintEpoch:], uint64(hint.Epoch))
+
+	binary.LittleEndian.PutUint32(buf[offHintKeySize:], uint32(hint.KeySize))
+	binary.LittleEndian.PutUint32(buf[offHintValueSize:], uint32(hint.ValueSize))
+	binary.LittleEndian.PutUint32(buf[offHintRecordOff:], uint32(hint.RecordOff))
+	copy(buf[HintHeader:], key)
+
+	return buf
+}
+
+func hintDecode(data []byte) (HintBlock, error) {
+	if len(data) < HintHeader {
+		return HintBlock{}, fmt.Errorf("record too short: %d bytes, need at least %d", len(data), HintHeader)
+	}
+
+	block := HintBlock{}
+	block.Epoch = int64(binary.LittleEndian.Uint64(data[offHintEpoch:offHintKeySize]))
+	block.KeySize = binary.LittleEndian.Uint32(data[offHintKeySize:offHintValueSize])
+	block.ValueSize = binary.LittleEndian.Uint32(data[offHintValueSize:offHintRecordOff])
+	block.RecordOff = binary.LittleEndian.Uint32(data[offHintRecordOff : offHintRecordOff+4])
+
+	if HintHeader+int(block.KeySize) != len(data) {
+		return HintBlock{}, fmt.Errorf("sizes inconsistent with buffer: header=%d key=%d total=%d",
+			HintHeader, block.KeySize, len(data))
+	}
+
+	block.Key = string(data[HintHeader : HintHeader+block.KeySize])
+
+	return block, nil
+}
