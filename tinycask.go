@@ -564,14 +564,19 @@ func (tc *tinycask) Merge() error {
 		return fmt.Errorf("failed to generate new file for rotation: %w", err)
 	}
 
-	for _, seg := range tc.segments {
+	liveData := make(map[string]HintBlock)
+
+	// Oldest -> newest so later writes overwrite earlier ones per key.
+	// filePrefix is zero-padded fixed width, so lexical order == numeric order.
+	ids := slices.Sorted(maps.Keys(tc.segments))
+
+	for _, id := range ids {
+		seg := tc.segments[id]
 		if seg.id == tc.activeID {
 			continue
 		}
 
 		var off uint32
-
-		liveData := make(map[string]HintBlock)
 		for {
 			buf := make([]byte, Header)
 			if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
@@ -614,34 +619,54 @@ func (tc *tinycask) Merge() error {
 			}
 			off += recordSize
 		}
+	}
 
-		newSeg, err := createSegment(tc.dir, fileName)
-		if err != nil {
-			return fmt.Errorf("failed to create segment for rotation: %w", err)
-		}
-		hf, err := generateNextHintFileName(fileName)
-		if err != nil {
-			return fmt.Errorf("failed to generate new hint file for merging: %w", err)
+	newSeg, err := createSegment(tc.dir, fileName)
+	if err != nil {
+		return fmt.Errorf("failed to create segment for rotation: %w", err)
+	}
+	hf, err := generateNextHintFileName(fileName)
+	if err != nil {
+		return fmt.Errorf("failed to generate new hint file for merging: %w", err)
+	}
+	hintFile, err := createHintFile(tc.dir, hf)
+	if err != nil {
+		return err
+	}
+
+	for _, b := range liveData {
+		if Header+len(b.Key)+len(b.Value)+int(newSeg.offset) > int(tc.opts.ThresholdOption) {
+			fileName, err = generateNextSegFileName(fileName)
+			if err != nil {
+				return fmt.Errorf("failed to generate new file for rotation: %w", err)
+			}
+
+			newSeg, err = createSegment(tc.dir, fileName)
+			if err != nil {
+				return fmt.Errorf("failed to create segment for rotation: %w", err)
+			}
+			hf, err := generateNextHintFileName(fileName)
+			if err != nil {
+				return fmt.Errorf("failed to generate new hint file for merging: %w", err)
+			}
+			hintFile, err = createHintFile(tc.dir, hf)
+			if err != nil {
+				return err
+			}
 		}
 
-		hintFile, err := createHintFile(tc.dir, hf)
+		now := time.Now().UnixMilli()
+		enc := encode(now, PUT, []byte(b.Key), b.Value)
+		_, err := newSeg.f.Write(enc)
+		if err != nil {
+			// Handle failure or partial writes here
+			return err
+		}
+		err = tc.writeHint(hintFile, b)
 		if err != nil {
 			return err
 		}
-		for _, b := range liveData {
-			now := time.Now().UnixMilli()
-			enc := encode(now, PUT, []byte(b.Key), b.Value)
-			_, err := newSeg.f.Write(enc)
-			if err != nil {
-				// Handle failure or partial writes here
-				return err
-			}
-			err = tc.writeHint(hintFile, b)
-			if err != nil {
-				return err
-			}
-		}
-
+		newSeg.offset += uint32(len(enc))
 	}
 	return nil
 }

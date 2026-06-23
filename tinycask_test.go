@@ -680,3 +680,68 @@ func TestCreateSegment_FreshNameSucceeds(t *testing.T) {
 	require.NoError(t, err, "fd must be writable (O_RDWR)")
 	require.Equal(t, 2, n)
 }
+
+func taggedVal(tag string) []byte {
+	v := bytes.Repeat([]byte("x"), int(maxValueSize))
+	copy(v, tag)
+	return v
+}
+
+func immutableSegs(t *testing.T, dir, activeID string) []string {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(dir, "*.data"))
+	require.NoError(t, err)
+	var out []string
+	for _, p := range m {
+		if filepath.Base(p) != activeID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func TestMerge(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+	tc := db.(*tinycask)
+
+	// Each big write rotates, so a..e land in five separate segments.
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, db.Put(k, taggedVal(k+"-v1")), "Put %q", k)
+	}
+	require.GreaterOrEqual(t, countSegs(t, dir), 3, "precondition: >=3 segments")
+
+	// Overwrite some (stale copies now linger in old segments) and delete one.
+	require.NoError(t, db.Put("a", taggedVal("a-v2")), "overwrite a")
+	require.NoError(t, db.Put("c", taggedVal("c-v2")), "overwrite c")
+	require.NoError(t, db.Delete("b"), "delete b")
+
+	want := map[string][]byte{
+		"a": taggedVal("a-v2"),
+		"c": taggedVal("c-v2"),
+		"d": taggedVal("d-v1"),
+		"e": taggedVal("e-v1"),
+	}
+
+	activeID := tc.activeID
+	oldImmutable := immutableSegs(t, dir, activeID)
+	require.NotEmpty(t, oldImmutable, "precondition: immutable segments exist to compact")
+
+	require.NoError(t, db.Merge(), "Merge")
+
+	// every live key still resolves to its latest value; b stays deleted.
+	for k, v := range want {
+		got, err := db.Get(k)
+		require.NoError(t, err, "Get %q after merge", k)
+		require.True(t, bytes.Equal(v, got), "latest value for %q after merge", k)
+	}
+	_, err = db.Get("b")
+	require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after merge")
+
+	// the pre-merge immutable segments must be cleaned up.
+	for _, p := range oldImmutable {
+		require.NoFileExists(t, p, "old immutable segment must be removed after merge")
+	}
+}

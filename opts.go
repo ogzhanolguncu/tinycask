@@ -41,8 +41,10 @@ const (
 	maxValueSize uint64 = 1 << 20  // 1 MiB
 	headerSize   uint64 = offKey   // CRC+epoch+type+keysize+valsize
 
-	// floor must hold at least one max-size record, with headroom
-	minThreshold     uint64 = maxKeySize + maxValueSize + headerSize
+	// floor must hold at least the header of one record. Kept tiny so demos can
+	// force rotation with small, human-readable values (a max-size record simply
+	// always rotates onto its own segment, which is fine).
+	minThreshold     uint64 = headerSize
 	maxThreshold     uint64 = 256 << 20 // 256 MiB ceiling
 	defaultThreshold uint64 = 128 << 20
 
