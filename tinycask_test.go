@@ -31,7 +31,7 @@ func newDBDir(t *testing.T) (*tinycask, string) {
 
 // segPath returns the path to the first segment file inside dir.
 func segPath(dir string) string {
-	return filepath.Join(dir, fmt.Sprintf(filePrefix, 1))
+	return filepath.Join(dir, fmt.Sprintf(dataFilePrefix, 1))
 }
 
 // Happy path through the storage layer: write -> keydir -> ReadAt -> decode.
@@ -633,7 +633,7 @@ func TestInterval_ConcurrentWrites(t *testing.T) {
 // two writers share one active fd, or clobber an existing segment).
 func TestCreateSegment_AlreadyExists(t *testing.T) {
 	dir := t.TempDir()
-	name := fmt.Sprintf(filePrefix, 1)
+	name := fmt.Sprintf(dataFilePrefix, 1)
 
 	seg, err := createSegment(dir, name)
 	require.NoError(t, err, "first create")
@@ -649,7 +649,7 @@ func TestCreateSegment_AlreadyExists(t *testing.T) {
 // the fd, so prior segment bytes survive a failed create. Guards against data loss.
 func TestCreateSegment_ExistingDataUntouched(t *testing.T) {
 	dir := t.TempDir()
-	name := fmt.Sprintf(filePrefix, 1)
+	name := fmt.Sprintf(dataFilePrefix, 1)
 	path := filepath.Join(dir, name)
 
 	want := []byte("existing segment bytes")
@@ -667,7 +667,7 @@ func TestCreateSegment_ExistingDataUntouched(t *testing.T) {
 // and a live fd that accepts writes. Asserts the branch the EEXIST guard sits in.
 func TestCreateSegment_FreshNameSucceeds(t *testing.T) {
 	dir := t.TempDir()
-	name := fmt.Sprintf(filePrefix, 7)
+	name := fmt.Sprintf(dataFilePrefix, 7)
 
 	seg, err := createSegment(dir, name)
 	require.NoError(t, err, "create fresh")

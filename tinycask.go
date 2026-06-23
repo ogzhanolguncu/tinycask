@@ -19,7 +19,10 @@ import (
 	contract "github.com/ogzhanolguncu/bitcask/pkg"
 )
 
-const filePrefix = "%09d.data"
+const (
+	dataFilePrefix = "%09d.data"
+	hintFilePrefix = "%09d.hint"
+)
 
 var (
 	ErrKeyNotFound    = errors.New("tinycask: key not found")
@@ -38,6 +41,7 @@ type Tinycask interface {
 	Delete(key string) error
 	Keys() iter.Seq[string]
 	Fold(fn func(key string, val []byte) bool) error
+	Merge() error
 	Close() error
 }
 
@@ -141,14 +145,23 @@ func isSegmentFile(name string) bool {
 // oldest->newest) both depend on it; unpadded ids diverge past 10 segments.
 func generateNextSegFileName(activeSeg string) (string, error) {
 	if activeSeg == "" {
-		return fmt.Sprintf(filePrefix, 1), nil
+		return fmt.Sprintf(dataFilePrefix, 1), nil
 	}
 	s := strings.TrimSuffix(activeSeg, ".data")
 	n, err := strconv.Atoi(s)
 	if err != nil {
 		return "", fmt.Errorf("failed to convert segment name to int: %w", err)
 	}
-	return fmt.Sprintf(filePrefix, n+1), nil
+	return fmt.Sprintf(dataFilePrefix, n+1), nil
+}
+
+func generateNextHintFileName(dataFile string) (string, error) {
+	s := strings.TrimSuffix(dataFile, ".data")
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return "", fmt.Errorf("failed to convert segment name to int: %w", err)
+	}
+	return fmt.Sprintf(hintFilePrefix, n), nil
 }
 
 func getDataFiles(entries []os.DirEntry) []string {
@@ -195,6 +208,32 @@ func createSegment(dir, name string) (seg *Segment, err error) {
 		offset: 0,
 		f:      f,
 	}, nil
+}
+
+func createHintFile(dir, name string) (hint *os.File, err error) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open dir for segment creation: %w", err)
+	}
+	defer func() {
+		_ = d.Close()
+	}()
+
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file for segment creation: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+		}
+	}()
+
+	if err = d.Sync(); err != nil {
+		return nil, fmt.Errorf("sync segment %s: %w", dir, err)
+	}
+
+	return f, nil
 }
 
 func loadSegments(dir string) (map[string]*Segment, string, error) {
@@ -506,6 +545,112 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 		if !fn(k, val) {
 			return nil
 		}
+	}
+	return nil
+}
+
+type HintBlock struct {
+	Epoch     int64
+	Key       string
+	Value     []byte
+	KeySize   uint32
+	ValueSize uint32
+	RecordOff uint32
+}
+
+func (tc *tinycask) Merge() error {
+	fileName, err := generateNextSegFileName(tc.activeID)
+	if err != nil {
+		return fmt.Errorf("failed to generate new file for rotation: %w", err)
+	}
+
+	for _, seg := range tc.segments {
+		if seg.id == tc.activeID {
+			continue
+		}
+
+		var off uint32
+
+		liveData := make(map[string]HintBlock)
+		for {
+			buf := make([]byte, Header)
+			if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
+				if errors.Is(err, io.EOF) {
+					break // EOF
+				}
+				return err
+			}
+
+			keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
+			valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
+
+			recordSize := Header + keySize + valSize
+			record := make([]byte, recordSize)
+
+			if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
+				if errors.Is(err, io.EOF) {
+					break // EOF
+				}
+				return err
+			}
+			block, err := decode(record)
+			if err != nil {
+				return ErrChecksumFailed
+			}
+
+			if block.Type == DELETE {
+				delete(liveData, block.Key)
+				off += recordSize
+				continue
+			}
+
+			liveData[block.Key] = HintBlock{
+				Epoch:     block.Epoch,
+				Key:       block.Key,
+				KeySize:   block.KeySize,
+				ValueSize: block.ValueSize,
+				Value:     block.Value,
+				RecordOff: off,
+			}
+			off += recordSize
+		}
+
+		newSeg, err := createSegment(tc.dir, fileName)
+		if err != nil {
+			return fmt.Errorf("failed to create segment for rotation: %w", err)
+		}
+		hf, err := generateNextHintFileName(fileName)
+		if err != nil {
+			return fmt.Errorf("failed to generate new hint file for merging: %w", err)
+		}
+
+		hintFile, err := createHintFile(tc.dir, hf)
+		if err != nil {
+			return err
+		}
+		for _, b := range liveData {
+			now := time.Now().UnixMilli()
+			enc := encode(now, PUT, []byte(b.Key), b.Value)
+			_, err := newSeg.f.Write(enc)
+			if err != nil {
+				// Handle failure or partial writes here
+				return err
+			}
+			err = tc.writeHint(hintFile, b)
+			if err != nil {
+				return err
+			}
+		}
+
+	}
+	return nil
+}
+
+func (tc *tinycask) writeHint(hintFile *os.File, record HintBlock) error {
+	enc := hintEncode(record, []byte(record.Key))
+	_, err := hintFile.Write(enc)
+	if err != nil {
+		return err
 	}
 	return nil
 }
