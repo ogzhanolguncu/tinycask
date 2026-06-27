@@ -155,15 +155,6 @@ func generateNextSegFileName(activeSeg string) (string, error) {
 	return fmt.Sprintf(dataFilePrefix, n+1), nil
 }
 
-func generateNextHintFileName(dataFile string) (string, error) {
-	s := strings.TrimSuffix(dataFile, ".data")
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return "", fmt.Errorf("failed to convert segment name to int: %w", err)
-	}
-	return fmt.Sprintf(hintFilePrefix, n), nil
-}
-
 func getDataFiles(entries []os.DirEntry) []string {
 	// Keep only real segment files. Ignores dirs, editor temp files, lost+found,
 	// future .hint/.merge.tmp, etc. ReadDir is sorted, so this stays sorted.
@@ -208,32 +199,6 @@ func createSegment(dir, name string) (seg *Segment, err error) {
 		offset: 0,
 		f:      f,
 	}, nil
-}
-
-func createHintFile(dir, name string) (hint *os.File, err error) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open dir for segment creation: %w", err)
-	}
-	defer func() {
-		_ = d.Close()
-	}()
-
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file for segment creation: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-		}
-	}()
-
-	if err = d.Sync(); err != nil {
-		return nil, fmt.Errorf("sync segment %s: %w", dir, err)
-	}
-
-	return f, nil
 }
 
 func loadSegments(dir string) (map[string]*Segment, string, error) {
@@ -340,11 +305,19 @@ func (tc *tinycask) replayFromDisk() error {
 			}
 
 			if block.Type == DELETE {
+				if prev, ok := keydir[block.Key]; ok && prev.Epoch > block.Epoch {
+					off += recordSize
+					continue
+				}
 				delete(keydir, block.Key)
 				off += recordSize
 				continue
 			}
 
+			if prev, ok := keydir[block.Key]; ok && prev.Epoch > block.Epoch {
+				off += recordSize
+				continue
+			}
 			keydir[block.Key] = Entry{
 				FileID:       seg.id,
 				RecordOffset: off,
@@ -389,7 +362,12 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 		return Entry{}, fmt.Errorf("value length %d exceeds maximum: %w", len(val), ErrValueTooLarge)
 	}
 
-	if Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.ThresholdOption) {
+	// Never rotate an empty active segment: an oversized record (bigger than the
+	// threshold on its own) is written where it is rather than pushed onto a fresh
+	// empty file, which would just leave the current one wasted. Mirrors the
+	// tmpOff>0 guard in Merge's slot roll.
+	if tc.activeSegment().offset > 0 &&
+		Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.ThresholdOption) {
 		fileName, err := generateNextSegFileName(tc.activeID)
 		if err != nil {
 			return Entry{}, fmt.Errorf("failed to generate new file for rotation: %w", err)
@@ -552,132 +530,233 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 type HintBlock struct {
 	Epoch     int64
 	Key       string
-	Value     []byte
 	KeySize   uint32
 	ValueSize uint32
 	RecordOff uint32
 }
 
+type tmpSlot struct {
+	dataID string // final data filename, e.g. 000000001.data
+	data   *os.File
+	hint   *os.File
+}
+
 func (tc *tinycask) Merge() error {
-	fileName, err := generateNextSegFileName(tc.activeID)
-	if err != nil {
-		return fmt.Errorf("failed to generate new file for rotation: %w", err)
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.broken {
+		return ErrCorrupted
 	}
 
-	liveData := make(map[string]HintBlock)
+	mergeSet := make(map[string]struct{}, len(tc.segments)-1)
+	for _, v := range tc.segments {
+		if v.id == tc.activeID {
+			continue
+		}
+		mergeSet[v.id] = struct{}{}
+	}
+	if len(mergeSet) == 0 {
+		return nil // Nothing to compact
+	}
+	targetIDs := slices.Sorted(maps.Keys(mergeSet))
 
-	// Oldest -> newest so later writes overwrite earlier ones per key.
-	// filePrefix is zero-padded fixed width, so lexical order == numeric order.
-	ids := slices.Sorted(maps.Keys(tc.segments))
+	staged := map[string]Entry{}
 
-	for _, id := range ids {
-		seg := tc.segments[id]
-		if seg.id == tc.activeID {
+	var tmps []tmpSlot
+	var tmpData, tmpHint *os.File
+	var tmpOff uint32
+	slot := 0
+
+	for k, e := range tc.keydir {
+		if _, ok := mergeSet[e.FileID]; !ok {
 			continue
 		}
 
-		var off uint32
-		for {
-			buf := make([]byte, Header)
-			if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
-				if errors.Is(err, io.EOF) {
-					break // EOF
-				}
-				return err
-			}
-
-			keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
-			valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
-
-			recordSize := Header + keySize + valSize
-			record := make([]byte, recordSize)
-
-			if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
-				if errors.Is(err, io.EOF) {
-					break // EOF
-				}
-				return err
-			}
-			block, err := decode(record)
-			if err != nil {
-				return ErrChecksumFailed
-			}
-
-			if block.Type == DELETE {
-				delete(liveData, block.Key)
-				off += recordSize
-				continue
-			}
-
-			liveData[block.Key] = HintBlock{
-				Epoch:     block.Epoch,
-				Key:       block.Key,
-				KeySize:   block.KeySize,
-				ValueSize: block.ValueSize,
-				Value:     block.Value,
-				RecordOff: off,
-			}
-			off += recordSize
-		}
-	}
-
-	newSeg, err := createSegment(tc.dir, fileName)
-	if err != nil {
-		return fmt.Errorf("failed to create segment for rotation: %w", err)
-	}
-	hf, err := generateNextHintFileName(fileName)
-	if err != nil {
-		return fmt.Errorf("failed to generate new hint file for merging: %w", err)
-	}
-	hintFile, err := createHintFile(tc.dir, hf)
-	if err != nil {
-		return err
-	}
-
-	for _, b := range liveData {
-		if Header+len(b.Key)+len(b.Value)+int(newSeg.offset) > int(tc.opts.ThresholdOption) {
-			fileName, err = generateNextSegFileName(fileName)
-			if err != nil {
-				return fmt.Errorf("failed to generate new file for rotation: %w", err)
-			}
-
-			newSeg, err = createSegment(tc.dir, fileName)
-			if err != nil {
-				return fmt.Errorf("failed to create segment for rotation: %w", err)
-			}
-			hf, err := generateNextHintFileName(fileName)
-			if err != nil {
-				return fmt.Errorf("failed to generate new hint file for merging: %w", err)
-			}
-			hintFile, err = createHintFile(tc.dir, hf)
-			if err != nil {
-				return err
-			}
-		}
-
-		now := time.Now().UnixMilli()
-		enc := encode(now, PUT, []byte(b.Key), b.Value)
-		_, err := newSeg.f.Write(enc)
+		val, err := tc.readVal(e)
 		if err != nil {
-			// Handle failure or partial writes here
+			return fmt.Errorf("merge: read live key %q: %w", k, err)
+		}
+		rec := uint32(Header) + uint32(len(k)) + uint32(len(val))
+
+		switch {
+		case tmpData == nil:
+			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
+			if err != nil {
+				return err
+			}
+			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
+
+		case tmpOff > 0 && int(tmpOff)+int(rec) > int(tc.opts.ThresholdOption) && slot+1 < len(targetIDs):
+			if err = tmpData.Sync(); err != nil {
+				return err
+			}
+			if err = tmpHint.Sync(); err != nil {
+				return err
+			}
+			slot++
+			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
+			if err != nil {
+				return err
+			}
+			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
+			tmpOff = 0
+		}
+
+		if _, err = tmpData.Write(encode(e.Epoch, PUT, []byte(k), val)); err != nil {
+			return fmt.Errorf("merge: write record %q: %w", k, err)
+		}
+		hintEnc := hintEncode(HintBlock{
+			Epoch:     e.Epoch,
+			Key:       k,
+			KeySize:   uint32(len(k)),
+			ValueSize: e.ValueSize,
+			RecordOff: tmpOff,
+		}, []byte(k))
+		if _, err = tmpHint.Write(hintEnc); err != nil {
+			return fmt.Errorf("merge: write hint %q: %w", k, err)
+		}
+
+		staged[k] = Entry{
+			FileID:       targetIDs[slot],
+			RecordOffset: tmpOff,
+			RecordSize:   rec,
+			ValueSize:    e.ValueSize,
+			Epoch:        e.Epoch,
+		}
+		tmpOff += rec
+	}
+
+	var reused, obsolete []string
+	if tmpData == nil {
+		obsolete = targetIDs
+	} else {
+		reused = targetIDs[:slot+1]
+		obsolete = targetIDs[slot+1:]
+	}
+
+	for _, tmp := range tmps {
+		if err := tmp.data.Sync(); err != nil {
 			return err
 		}
-		err = tc.writeHint(hintFile, b)
-		if err != nil {
+		if err := tmp.hint.Sync(); err != nil {
 			return err
 		}
-		newSeg.offset += uint32(len(enc))
 	}
+
+	for _, tmp := range tmps {
+		base := strings.TrimSuffix(tmp.dataID, ".data")
+		dataTmp := filepath.Join(tc.dir, base+".data.merge")
+		hintTmp := filepath.Join(tc.dir, base+".hint.merge")
+		dataDst := filepath.Join(tc.dir, tmp.dataID)
+		hintDst := filepath.Join(tc.dir, base+".hint")
+
+		if err := tmp.data.Close(); err != nil {
+			return fmt.Errorf("merge: close temp data %s: %w", base, err)
+		}
+		if err := tmp.hint.Close(); err != nil {
+			return fmt.Errorf("merge: close temp data %s: %w", base, err)
+		}
+
+		if old, ok := tc.segments[tmp.dataID]; ok {
+			if err := old.f.Close(); err != nil {
+				return fmt.Errorf("merge: close stale segment %s: %w", tmp.dataID, err)
+			}
+		}
+
+		if err := os.Rename(dataTmp, dataDst); err != nil {
+			return fmt.Errorf("merge: rename %s: %w", dataTmp, err)
+		}
+
+		if err := os.Rename(hintTmp, hintDst); err != nil {
+			return fmt.Errorf("merge: rename %s: %w", hintTmp, err)
+		}
+	}
+	if err := fsyncDir(tc.dir); err != nil {
+		return fmt.Errorf("merge: fsync dir after rename: %w", err)
+	}
+
+	for _, id := range obsolete {
+		base := strings.TrimSuffix(id, ".data")
+		if seg, ok := tc.segments[id]; ok {
+			if err := seg.f.Close(); err != nil {
+				return fmt.Errorf("merge: close surplus %s: %w", id, err)
+			}
+		}
+		if err := os.Remove(filepath.Join(tc.dir, id)); err != nil {
+			return fmt.Errorf("merge: remove obsolete %s: %w", id, err)
+		}
+
+		if err := os.Remove(filepath.Join(tc.dir, base+".hint")); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("merge: failed to remove hint file %s: %w", filepath.Join(tc.dir, base+".hint"), err)
+		}
+	}
+	if err := fsyncDir(tc.dir); err != nil {
+		return fmt.Errorf("merge: fsync dir after obsolete cleanup: %w", err)
+	}
+
+	for _, id := range reused {
+		f, err := os.OpenFile(filepath.Join(tc.dir, id), os.O_RDONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("merge: failed to open file: %w", err)
+		}
+
+		info, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("merge: cannot stat file: %w", err)
+		}
+
+		segment := &Segment{
+			f:      f,
+			id:     id,
+			offset: uint32(info.Size()),
+		}
+
+		tc.segments[id] = segment
+	}
+	for _, id := range obsolete {
+		delete(tc.segments, id)
+	}
+
+	for k, v := range staged {
+		if _, ok := mergeSet[tc.keydir[k].FileID]; !ok {
+			continue
+		}
+		tc.keydir[k] = v
+	}
+
 	return nil
 }
 
-func (tc *tinycask) writeHint(hintFile *os.File, record HintBlock) error {
-	enc := hintEncode(record, []byte(record.Key))
-	_, err := hintFile.Write(enc)
+func fsyncDir(dir string) (err error) {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	return nil
+	defer func() {
+		if cerr := d.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	return d.Sync()
+}
+
+func openTemp(dir, dataID string) (tmpData *os.File, tmpHint *os.File, err error) {
+	base := strings.TrimSuffix(dataID, ".data")
+	dataPath := filepath.Join(dir, base+".data.merge")
+	hintPath := filepath.Join(dir, base+".hint.merge")
+
+	tmpData, err = os.OpenFile(dataPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open temp data %s: %w", dataPath, err)
+	}
+
+	tmpHint, err = os.OpenFile(hintPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = tmpData.Close()
+		return nil, nil, fmt.Errorf("open temp hint %s: %w", hintPath, err)
+	}
+
+	return tmpData, tmpHint, nil
 }
 
 func (tc *tinycask) Close() error {

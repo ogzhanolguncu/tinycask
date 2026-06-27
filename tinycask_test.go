@@ -700,48 +700,196 @@ func immutableSegs(t *testing.T, dir, activeID string) []string {
 	return out
 }
 
-func TestMerge(t *testing.T) {
+// --- Merge / compaction (Option A: low-id reuse) ---
+
+// mergeTemps returns leftover *.merge temp files. A clean merge leaves none.
+func mergeTemps(t *testing.T, dir string) []string {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(dir, "*.merge"))
+	require.NoError(t, err)
+	return m
+}
+
+// seedForMerge writes a..e (each big enough to rotate under minThreshold), then
+// overwrites a and c and deletes b, leaving stale copies + a tombstone scattered
+// across immutable segments. Returns the live snapshot the DB must hold afterward.
+func seedForMerge(t *testing.T, db Tinycask) map[string][]byte {
+	t.Helper()
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, db.Put(k, taggedVal(k+"-v1")), "Put %q", k)
+	}
+	require.NoError(t, db.Put("a", taggedVal("a-v2")), "overwrite a")
+	require.NoError(t, db.Put("c", taggedVal("c-v2")), "overwrite c")
+	require.NoError(t, db.Delete("b"), "delete b")
+	return map[string][]byte{
+		"a": taggedVal("a-v2"),
+		"c": taggedVal("c-v2"),
+		"d": taggedVal("d-v1"),
+		"e": taggedVal("e-v1"),
+	}
+}
+
+func TestMerge_CompactsAndPreservesState(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(dir, WithThresholdOf(minThreshold))
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = db.Close() })
 	tc := db.(*tinycask)
 
-	// Each big write rotates, so a..e land in five separate segments.
-	for _, k := range []string{"a", "b", "c", "d", "e"} {
-		require.NoError(t, db.Put(k, taggedVal(k+"-v1")), "Put %q", k)
-	}
-	require.GreaterOrEqual(t, countSegs(t, dir), 3, "precondition: >=3 segments")
+	want := seedForMerge(t, db)
 
-	// Overwrite some (stale copies now linger in old segments) and delete one.
-	require.NoError(t, db.Put("a", taggedVal("a-v2")), "overwrite a")
-	require.NoError(t, db.Put("c", taggedVal("c-v2")), "overwrite c")
-	require.NoError(t, db.Delete("b"), "delete b")
-
-	want := map[string][]byte{
-		"a": taggedVal("a-v2"),
-		"c": taggedVal("c-v2"),
-		"d": taggedVal("d-v1"),
-		"e": taggedVal("e-v1"),
-	}
-
-	activeID := tc.activeID
-	oldImmutable := immutableSegs(t, dir, activeID)
-	require.NotEmpty(t, oldImmutable, "precondition: immutable segments exist to compact")
+	activeBefore := tc.activeID
+	segsBefore := countSegs(t, dir)
+	require.GreaterOrEqual(t, len(immutableSegs(t, dir, activeBefore)), 3,
+		"precondition: >=3 immutable segments to compact")
 
 	require.NoError(t, db.Merge(), "Merge")
 
-	// every live key still resolves to its latest value; b stays deleted.
 	for k, v := range want {
 		got, err := db.Get(k)
 		require.NoError(t, err, "Get %q after merge", k)
-		require.True(t, bytes.Equal(v, got), "latest value for %q after merge", k)
+		require.Equal(t, v, got, "latest value for %q after merge", k)
 	}
 	_, err = db.Get("b")
 	require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after merge")
 
-	// the pre-merge immutable segments must be cleaned up.
-	for _, p := range oldImmutable {
-		require.NoFileExists(t, p, "old immutable segment must be removed after merge")
+	require.Less(t, countSegs(t, dir), segsBefore, "merge must reduce the segment count")
+	require.Equal(t, activeBefore, tc.activeID, "merge must not touch the active segment")
+	require.Empty(t, mergeTemps(t, dir), "merge must leave no .merge temps")
+
+	require.NoError(t, db.Put("f", taggedVal("f-v1")), "Put after merge")
+	got, err := db.Get("f")
+	require.NoError(t, err, "Get new key after merge")
+	require.Equal(t, taggedVal("f-v1"), got)
+}
+
+// Merged data + hints must be durable: a fresh Open replays disk into the same
+// state, proving the rename/fsync commit and epoch-tiebreak replay hold.
+func TestMerge_SurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+
+	want := seedForMerge(t, db)
+	require.NoError(t, db.Merge(), "Merge")
+	require.NoError(t, db.Close(), "Close before reopen")
+
+	db2, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "reopen")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	for k, v := range want {
+		got, err := db2.Get(k)
+		require.NoError(t, err, "Get %q after reopen", k)
+		require.Equal(t, v, got, "value for %q after reopen", k)
 	}
+	_, err = db2.Get("b")
+	require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after reopen")
+}
+
+// When every immutable record is dead, merge keeps no reused slots and drops all
+// inputs. The active segment (holding the latest tombstones) survives.
+func TestMerge_AllDead(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+	tc := db.(*tinycask)
+
+	keys := []string{"a", "b", "c"}
+	for _, k := range keys {
+		require.NoError(t, db.Put(k, taggedVal(k)))
+	}
+	for _, k := range keys {
+		require.NoError(t, db.Delete(k))
+	}
+	require.NotEmpty(t, immutableSegs(t, dir, tc.activeID),
+		"precondition: immutable segments exist to drop")
+
+	require.NoError(t, db.Merge(), "Merge")
+
+	for _, k := range keys {
+		_, err := db.Get(k)
+		require.ErrorIs(t, err, ErrKeyNotFound, "%q must stay gone", k)
+	}
+	require.Empty(t, mergeTemps(t, dir), "merge must leave no .merge temps")
+}
+
+// Merge with only an active segment (no immutables) is a no-op, not an error.
+func TestMerge_NoImmutables(t *testing.T) {
+	db := newDB(t) // default threshold -> no rotation -> single active segment
+	require.NoError(t, db.Put("a", []byte("v1")))
+	require.NoError(t, db.Put("b", []byte("v2")))
+
+	require.NoError(t, db.Merge(), "Merge with only an active segment must be a no-op")
+
+	got, err := db.Get("a")
+	require.NoError(t, err)
+	require.Equal(t, []byte("v1"), got)
+}
+
+func TestMerge_Idempotent(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	want := seedForMerge(t, db)
+
+	require.NoError(t, db.Merge(), "first merge")
+	segs := countSegs(t, dir)
+
+	require.NoError(t, db.Merge(), "second merge")
+	require.Equal(t, segs, countSegs(t, dir), "re-merging stable data must not change segment count")
+
+	for k, v := range want {
+		got, err := db.Get(k)
+		require.NoError(t, err, "Get %q after re-merge", k)
+		require.Equal(t, v, got, "value for %q after re-merge", k)
+	}
+	require.Empty(t, mergeTemps(t, dir), "merge must leave no .merge temps")
+}
+
+// writeSeg drops raw encoded records straight into a .data file, bypassing the
+// write path — lets a test stage an exact on-disk layout (file id, epoch, order).
+func writeSeg(t *testing.T, dir, name string, recs ...[]byte) {
+	t.Helper()
+	var buf []byte
+	for _, r := range recs {
+		buf = append(buf, r...)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), buf, 0o644))
+}
+
+// Replay resolves duplicate keys by epoch, not file id. A torn merge can leave a
+// stale copy in a HIGHER-id segment beside the newer value in a lower-id merged
+// segment; the newer value must still win. Guards TODO 7 (PUT path).
+func TestReplay_EpochTiebreak(t *testing.T) {
+	dir := t.TempDir()
+	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 1), encode(100, PUT, []byte("k"), []byte("new")))
+	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 2), encode(50, PUT, []byte("k"), []byte("old")))
+
+	db, err := Open(dir)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	got, err := db.Get("k")
+	require.NoError(t, err, "Get k")
+	require.Equal(t, []byte("new"), got, "higher epoch must win regardless of file id")
+}
+
+// A stale tombstone left in a higher-id segment (older epoch) must not erase a
+// newer live write in a lower-id segment. Guards TODO 7 (DELETE path).
+func TestReplay_StaleTombstoneIgnored(t *testing.T) {
+	dir := t.TempDir()
+	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 1), encode(100, PUT, []byte("k"), []byte("live")))
+	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 2), encode(50, DELETE, []byte("k"), nil))
+
+	db, err := Open(dir)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	got, err := db.Get("k")
+	require.NoError(t, err, "stale older tombstone must not delete newer live key")
+	require.Equal(t, []byte("live"), got)
 }
