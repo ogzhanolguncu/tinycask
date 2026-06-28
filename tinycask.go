@@ -25,14 +25,15 @@ const (
 )
 
 var (
-	ErrKeyNotFound    = errors.New("tinycask: key not found")
-	ErrDatabaseClosed = errors.New("tinycask: database closed")
-	ErrChecksumFailed = errors.New("tinycask: checksum failed")
-	ErrKeyTooLarge    = errors.New("tinycask: key too large")
-	ErrValueTooLarge  = errors.New("tinycask: value too large")
-	ErrEmptyKey       = errors.New("tinycask: empty key")
-	ErrCorrupted      = errors.New("tinycask: data corrupted")
-	ErrSegmentMissing = errors.New("tinycask: segment not found")
+	ErrKeyNotFound     = errors.New("tinycask: key not found")
+	ErrDatabaseClosed  = errors.New("tinycask: database closed")
+	ErrChecksumFailed  = errors.New("tinycask: checksum failed")
+	ErrKeyTooLarge     = errors.New("tinycask: key too large")
+	ErrValueTooLarge   = errors.New("tinycask: value too large")
+	ErrEmptyKey        = errors.New("tinycask: empty key")
+	ErrCorrupted       = errors.New("tinycask: data corrupted")
+	ErrSegmentMissing  = errors.New("tinycask: segment not found")
+	ErrMergeInProgress = errors.New("tinycask: merge in progress")
 )
 
 type Tinycask interface {
@@ -54,17 +55,18 @@ type Entry struct {
 }
 
 type tinycask struct {
-	dir      string
-	segments map[string]*Segment
-	activeID string
-	keydir   map[string]Entry
-	dead     map[string]uint32
-	mu       *sync.RWMutex
-	broken   bool
-	opts     options
-	done     chan struct{}
-	dOnce    sync.Once
-	wg       sync.WaitGroup
+	dir       string
+	segments  map[string]*Segment
+	activeID  string
+	keydir    map[string]Entry
+	dead      map[string]uint32
+	mu        *sync.RWMutex
+	broken    bool
+	opts      options
+	done      chan struct{}
+	dOnce     sync.Once
+	wg        sync.WaitGroup
+	isMerging bool
 }
 
 func Open(dir string, opts ...Option) (Tinycask, error) {
@@ -92,6 +94,15 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 		opts:     o,
 		done:     make(chan struct{}),
 	}
+
+	entries, _ := os.ReadDir(tc.dir)
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasSuffix(n, ".data.merge") || strings.HasSuffix(n, ".hint.merge") {
+			os.Remove(filepath.Join(tc.dir, n))
+		}
+	}
+
 	err = tc.replayFromDisk()
 	if err != nil {
 		return nil, fmt.Errorf("replay from disk failed for %s: %w", dir, err)
@@ -161,9 +172,6 @@ func isSegmentFile(name string) bool {
 	return true
 }
 
-// INVARIANT: keep the %09d zero-pad so lexical order == numeric order.
-// loadSegments (last ReadDir entry = active) and replayFromDisk (sorted keys =
-// oldest->newest) both depend on it; unpadded ids diverge past 10 segments.
 func generateNextSegFileName(activeSeg string) (string, error) {
 	if activeSeg == "" {
 		return fmt.Sprintf(dataFilePrefix, 1), nil
@@ -470,9 +478,12 @@ func (tc *tinycask) readVal(e Entry) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrSegmentMissing, e.FileID)
 	}
-	buf := make([]byte, e.RecordSize)
+	return readValFrom(seg.f, e)
+}
 
-	if _, err := seg.f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
+func readValFrom(f *os.File, e Entry) ([]byte, error) {
+	buf := make([]byte, e.RecordSize)
+	if _, err := f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
 		return nil, err
 	}
 	block, err := decode(buf)
@@ -577,12 +588,27 @@ type tmpSlot struct {
 	hint   *os.File
 }
 
+type snapKey struct {
+	key string
+	e   Entry
+}
+
 func (tc *tinycask) Merge() error {
 	tc.mu.Lock()
-	defer tc.mu.Unlock()
 	if tc.broken {
+		tc.mu.Unlock()
 		return ErrCorrupted
 	}
+	if tc.isMerging {
+		tc.mu.Unlock()
+		return ErrMergeInProgress
+	}
+	tc.isMerging = true
+	defer func() {
+		tc.mu.Lock()
+		tc.isMerging = false
+		tc.mu.Unlock()
+	}()
 
 	mergeSet := make(map[string]struct{}, len(tc.segments)-1)
 	for _, v := range tc.segments {
@@ -592,9 +618,24 @@ func (tc *tinycask) Merge() error {
 		mergeSet[v.id] = struct{}{}
 	}
 	if len(mergeSet) == 0 {
+		tc.mu.Unlock()
 		return nil // Nothing to compact
+
 	}
 	targetIDs := slices.Sorted(maps.Keys(mergeSet))
+
+	var snapshot []snapKey
+	for k, e := range tc.keydir {
+		if _, ok := mergeSet[e.FileID]; ok {
+			snapshot = append(snapshot, snapKey{key: k, e: e})
+		}
+	}
+
+	fds := make(map[string]*os.File, len(mergeSet))
+	for id := range mergeSet {
+		fds[id] = tc.segments[id].f
+	}
+	tc.mu.Unlock()
 
 	staged := map[string]Entry{}
 
@@ -603,15 +644,13 @@ func (tc *tinycask) Merge() error {
 	var tmpOff uint32
 	slot := 0
 
-	for k, e := range tc.keydir {
-		if _, ok := mergeSet[e.FileID]; !ok {
-			continue
-		}
-
-		val, err := tc.readVal(e)
+	for _, sk := range snapshot {
+		k, e := sk.key, sk.e
+		val, err := readValFrom(fds[e.FileID], e)
 		if err != nil {
 			return fmt.Errorf("merge: read live key %q: %w", k, err)
 		}
+
 		rec := uint32(Header) + uint32(len(k)) + uint32(len(val))
 
 		switch {
@@ -661,6 +700,9 @@ func (tc *tinycask) Merge() error {
 		}
 		tmpOff += rec
 	}
+
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
 
 	var reused, obsolete []string
 	if tmpData == nil {
@@ -726,6 +768,7 @@ func (tc *tinycask) Merge() error {
 			return fmt.Errorf("merge: failed to remove hint file %s: %w", filepath.Join(tc.dir, base+".hint"), err)
 		}
 	}
+
 	if err := fsyncDir(tc.dir); err != nil {
 		return fmt.Errorf("merge: fsync dir after obsolete cleanup: %w", err)
 	}
@@ -748,9 +791,7 @@ func (tc *tinycask) Merge() error {
 		}
 
 		tc.segments[id] = segment
-		if err := tc.replayFile(id); err != nil {
-			return fmt.Errorf("merge: cannot replay file %s: %w", id, err)
-		}
+		tc.dead[id] = 0
 	}
 
 	for _, id := range obsolete {
@@ -759,7 +800,13 @@ func (tc *tinycask) Merge() error {
 	}
 
 	for k, v := range staged {
-		if _, ok := mergeSet[tc.keydir[k].FileID]; !ok {
+		cur, ok := tc.keydir[k]
+		if !ok {
+			// Deleted mid copy
+			continue
+		}
+		if _, inSet := mergeSet[cur.FileID]; !inSet {
+			// Moved to active
 			continue
 		}
 		tc.keydir[k] = v
