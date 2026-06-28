@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -878,8 +879,6 @@ func TestReplay_EpochTiebreak(t *testing.T) {
 	require.Equal(t, []byte("new"), got, "higher epoch must win regardless of file id")
 }
 
-// A stale tombstone left in a higher-id segment (older epoch) must not erase a
-// newer live write in a lower-id segment. Guards TODO 7 (DELETE path).
 func TestReplay_StaleTombstoneIgnored(t *testing.T) {
 	dir := t.TempDir()
 	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 1), encode(100, PUT, []byte("k"), []byte("live")))
@@ -892,4 +891,123 @@ func TestReplay_StaleTombstoneIgnored(t *testing.T) {
 	got, err := db.Get("k")
 	require.NoError(t, err, "stale older tombstone must not delete newer live key")
 	require.Equal(t, []byte("live"), got)
+}
+
+func TestAutoMerge_BackgroundCompacts(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(
+		dir,
+		WithThresholdOf(minThreshold), // every big value rotates -> many immutables
+		WithAutoMerge(true),
+		WithMergeThreshold(minMergeThreshold+0.01), // trip on the slightest garbage
+		WithMinSegments(minMinSegments),
+		WithMergeCheckInterval(minMergeCheckMs), // poll as fast as allowed
+	)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	want := seedForMerge(t, db) // overwrites a,c + deletes b => dead bytes + live survivors
+	segsBefore := countSegs(t, dir)
+
+	require.Eventually(t, func() bool {
+		return countSegs(t, dir) < segsBefore && len(mergeTemps(t, dir)) == 0
+	}, 5*time.Second, 5*time.Millisecond, "auto-merge must compact without manual Merge()")
+
+	for k, v := range want {
+		got, err := db.Get(k)
+		require.NoError(t, err, "Get %q after auto-merge", k)
+		require.Equal(t, v, got, "live value for %q must survive auto-merge", k)
+	}
+	_, err = db.Get("b")
+	require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after auto-merge")
+}
+
+func requireNoAutoMerge(t *testing.T, dir string, segsBefore int) {
+	t.Helper()
+	require.Never(t, func() bool {
+		return countSegs(t, dir) != segsBefore || len(mergeTemps(t, dir)) != 0
+	}, 300*time.Millisecond, 5*time.Millisecond, "auto-merge must not fire")
+}
+
+func TestAutoMerge_SkipsBelowThreshold(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(
+		dir,
+		WithThresholdOf(minThreshold), // one record per segment
+		WithAutoMerge(true),
+		WithMergeThreshold(0.5), // need >=50% dead to compact
+		WithMinSegments(minMinSegments),
+		WithMergeCheckInterval(minMergeCheckMs),
+	)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	for i := range 10 {
+		require.NoError(t, db.Put(fmt.Sprintf("k%d", i), taggedVal(fmt.Sprintf("k%d", i))))
+	}
+	require.NoError(t, db.Put("k0", taggedVal("k0-v2"))) // ~1/10 immutable bytes now dead
+
+	segsBefore := countSegs(t, dir)
+	requireNoAutoMerge(t, dir, segsBefore)
+
+	// Live data still intact and readable.
+	got, err := db.Get("k0")
+	require.NoError(t, err)
+	require.Equal(t, taggedVal("k0-v2"), got)
+}
+
+func TestAutoMerge_SkipsTooFewSegments(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(
+		dir,
+		WithThresholdOf(minThreshold),
+		WithAutoMerge(true),
+		WithMergeThreshold(minMergeThreshold+0.01), // ratio gate trivially satisfied
+		WithMinSegments(1000),                      // never reached in this test
+		WithMergeCheckInterval(minMergeCheckMs),
+	)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	want := seedForMerge(t, db)
+	segsBefore := countSegs(t, dir)
+	requireNoAutoMerge(t, dir, segsBefore)
+
+	for k, v := range want {
+		got, err := db.Get(k)
+		require.NoError(t, err, "Get %q", k)
+		require.Equal(t, v, got)
+	}
+}
+
+func TestAutoMerge_CompactsAllDeadSegments(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(
+		dir,
+		WithThresholdOf(minThreshold),
+		WithAutoMerge(true),
+		WithMergeThreshold(0.5),
+		WithMinSegments(minMinSegments),
+		WithMergeCheckInterval(minMergeCheckMs),
+	)
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+
+	keys := []string{"a", "b", "c"}
+	for _, k := range keys {
+		require.NoError(t, db.Put(k, taggedVal(k)))
+	}
+	for _, k := range keys {
+		require.NoError(t, db.Delete(k))
+	}
+	segsBefore := countSegs(t, dir)
+
+	require.Eventually(t, func() bool {
+		return countSegs(t, dir) < segsBefore && len(mergeTemps(t, dir)) == 0
+	}, 5*time.Second, 5*time.Millisecond, "auto-merge must reclaim fully-dead segments")
+
+	for _, k := range keys {
+		_, err := db.Get(k)
+		require.ErrorIs(t, err, ErrKeyNotFound, "%q must stay gone", k)
+	}
 }

@@ -58,6 +58,7 @@ type tinycask struct {
 	segments map[string]*Segment
 	activeID string
 	keydir   map[string]Entry
+	dead     map[string]uint32
 	mu       *sync.RWMutex
 	broken   bool
 	opts     options
@@ -83,6 +84,7 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 	tc := &tinycask{
 		dir:      dir,
 		keydir:   make(map[string]Entry),
+		dead:     make(map[string]uint32),
 		broken:   false,
 		mu:       &sync.RWMutex{},
 		segments: segments,
@@ -107,6 +109,25 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 				case <-ticker.C:
 					if err := tc.activeSegment().f.Sync(); err != nil {
 						log.Printf("interval sync failed: %v", err)
+					}
+				}
+			}
+		})
+	}
+
+	if tc.opts.AutoMergeEnabled {
+		t := time.NewTicker(time.Duration(tc.opts.AutoMergeInterval) * time.Millisecond)
+		tc.wg.Go(func() {
+			defer t.Stop()
+			for {
+				select {
+				case <-tc.done:
+					return
+				case <-t.C:
+					if tc.checkIfEligibleForMerge() { // RLock inside
+						if err := tc.Merge(); err != nil {
+							log.Printf("auto-merge: %v", err)
+						}
 					}
 				}
 			}
@@ -268,76 +289,82 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 }
 
 func (tc *tinycask) replayFromDisk() error {
-	keydir := make(map[string]Entry)
-
 	// Oldest -> newest so later writes overwrite earlier ones per key.
 	// filePrefix is zero-padded fixed width, so lexical order == numeric order.
 	ids := slices.Sorted(maps.Keys(tc.segments))
 
 	for _, id := range ids {
-		seg := tc.segments[id]
-		var off uint32
-
-		for {
-			buf := make([]byte, Header)
-			if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
-				if errors.Is(err, io.EOF) {
-					break // EOF
-				}
-				return err
-			}
-
-			keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
-			valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
-
-			recordSize := Header + keySize + valSize
-			record := make([]byte, recordSize)
-
-			if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
-				if errors.Is(err, io.EOF) {
-					break // EOF
-				}
-				return err
-			}
-			block, err := decode(record)
-			if err != nil {
-				return ErrChecksumFailed
-			}
-
-			if block.Type == DELETE {
-				if prev, ok := keydir[block.Key]; ok && prev.Epoch > block.Epoch {
-					off += recordSize
-					continue
-				}
-				delete(keydir, block.Key)
-				off += recordSize
-				continue
-			}
-
-			if prev, ok := keydir[block.Key]; ok && prev.Epoch > block.Epoch {
-				off += recordSize
-				continue
-			}
-			keydir[block.Key] = Entry{
-				FileID:       seg.id,
-				RecordOffset: off,
-				RecordSize:   recordSize,
-				ValueSize:    block.ValueSize,
-				Epoch:        block.Epoch,
-			}
-			off += recordSize
-		}
-
-		if id == tc.activeID {
-			segment := tc.activeSegment()
-			segment.offset = off
-			if err := segment.f.Truncate(int64(off)); err != nil {
-				return fmt.Errorf("truncate torn tail of %s: %w", segment.id, err)
-			}
+		if err := tc.replayFile(id); err != nil {
+			return err
 		}
 	}
 
-	tc.keydir = keydir
+	return nil
+}
+
+func (tc *tinycask) replayFile(id string) error {
+	seg := tc.segments[id]
+	var off, fileSize uint32
+
+	for {
+		buf := make([]byte, Header)
+		if _, err := seg.f.ReadAt(buf, int64(off)); err != nil {
+			if errors.Is(err, io.EOF) {
+				break // EOF
+			}
+			return err
+		}
+
+		keySize := binary.LittleEndian.Uint32(buf[offKeySize:offValueSize])
+		valSize := binary.LittleEndian.Uint32(buf[offValueSize:offKey])
+
+		recordSize := Header + keySize + valSize
+		record := make([]byte, recordSize)
+		fileSize += recordSize
+
+		if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
+			if errors.Is(err, io.EOF) {
+				break // EOF
+			}
+			return err
+		}
+		block, err := decode(record)
+		if err != nil {
+			return ErrChecksumFailed
+		}
+
+		if block.Type == DELETE {
+			if prev, ok := tc.keydir[block.Key]; ok && prev.Epoch > block.Epoch {
+				off += recordSize
+				continue
+			}
+			delete(tc.keydir, block.Key)
+			off += recordSize
+			continue
+		}
+
+		if prev, ok := tc.keydir[block.Key]; ok && prev.Epoch > block.Epoch {
+			off += recordSize
+			continue
+		}
+		tc.keydir[block.Key] = Entry{
+			FileID:       seg.id,
+			RecordOffset: off,
+			RecordSize:   recordSize,
+			ValueSize:    block.ValueSize,
+			Epoch:        block.Epoch,
+		}
+		tc.dead[id] = fileSize - recordSize
+		off += recordSize
+	}
+
+	if id == tc.activeID {
+		segment := tc.activeSegment()
+		segment.offset = off
+		if err := segment.f.Truncate(int64(off)); err != nil {
+			return fmt.Errorf("truncate torn tail of %s: %w", segment.id, err)
+		}
+	}
 	return nil
 }
 
@@ -367,7 +394,7 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	// empty file, which would just leave the current one wasted. Mirrors the
 	// tmpOff>0 guard in Merge's slot roll.
 	if tc.activeSegment().offset > 0 &&
-		Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.ThresholdOption) {
+		Header+len(key)+len(val)+int(tc.activeSegment().offset) > int(tc.opts.Threshold) {
 		fileName, err := generateNextSegFileName(tc.activeID)
 		if err != nil {
 			return Entry{}, fmt.Errorf("failed to generate new file for rotation: %w", err)
@@ -424,6 +451,11 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 func (tc *tinycask) Put(key string, val []byte) error {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+
+	if old, ok := tc.keydir[key]; ok {
+		tc.dead[old.FileID] += old.RecordSize
+	}
+
 	entry, err := tc.appendLocked(key, val, PUT)
 	if err != nil {
 		return err
@@ -473,6 +505,10 @@ func (tc *tinycask) Get(key string) ([]byte, error) {
 func (tc *tinycask) Delete(key string) error {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+
+	if old, ok := tc.keydir[key]; ok {
+		tc.dead[old.FileID] += old.RecordSize
+	}
 
 	if key == "" {
 		return ErrEmptyKey
@@ -536,7 +572,7 @@ type HintBlock struct {
 }
 
 type tmpSlot struct {
-	dataID string // final data filename, e.g. 000000001.data
+	dataID string
 	data   *os.File
 	hint   *os.File
 }
@@ -586,7 +622,7 @@ func (tc *tinycask) Merge() error {
 			}
 			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
 
-		case tmpOff > 0 && int(tmpOff)+int(rec) > int(tc.opts.ThresholdOption) && slot+1 < len(targetIDs):
+		case tmpOff > 0 && int(tmpOff)+int(rec) > int(tc.opts.Threshold) && slot+1 < len(targetIDs):
 			if err = tmpData.Sync(); err != nil {
 				return err
 			}
@@ -712,8 +748,13 @@ func (tc *tinycask) Merge() error {
 		}
 
 		tc.segments[id] = segment
+		if err := tc.replayFile(id); err != nil {
+			return fmt.Errorf("merge: cannot replay file %s: %w", id, err)
+		}
 	}
+
 	for _, id := range obsolete {
+		delete(tc.dead, id)
 		delete(tc.segments, id)
 	}
 
@@ -725,6 +766,26 @@ func (tc *tinycask) Merge() error {
 	}
 
 	return nil
+}
+
+func (tc *tinycask) checkIfEligibleForMerge() bool {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+
+	var totalDead, totalSize uint32
+	for id, seg := range tc.segments {
+		if id == tc.activeID {
+			continue
+		}
+		totalSize += seg.offset
+		totalDead += tc.dead[id]
+	}
+
+	immutables := len(tc.segments) - 1
+
+	return totalSize > 0 &&
+		float64(totalDead)/float64(totalSize) >= tc.opts.AutoMergeThreshold &&
+		immutables >= tc.opts.AutoMergeMinSegments
 }
 
 func fsyncDir(dir string) (err error) {
