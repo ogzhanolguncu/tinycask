@@ -593,46 +593,39 @@ type snapKey struct {
 	e   Entry
 }
 
+type mergeLayout struct {
+	reused   []string
+	obsolete []string
+}
+
 func (tc *tinycask) Merge() error {
-	tc.mu.Lock()
-	if tc.broken {
-		tc.mu.Unlock()
-		return ErrCorrupted
+	plan, ok, err := tc.beginMerge()
+	if err != nil || !ok {
+		return err
 	}
-	if tc.isMerging {
-		tc.mu.Unlock()
-		return ErrMergeInProgress
-	}
-	tc.isMerging = true
-	defer func() {
-		tc.mu.Lock()
-		tc.isMerging = false
-		tc.mu.Unlock()
-	}()
+	defer tc.endMerge()
 
-	mergeSet := make(map[string]struct{}, len(tc.segments)-1)
-	for _, v := range tc.segments {
-		if v.id == tc.activeID {
-			continue
-		}
-		mergeSet[v.id] = struct{}{}
+	staged, tmps, layout, err := tc.copyLive(plan) // lock-free: the slow part
+	if err != nil {
+		cleanupTemps(tc.dir, tmps) // discard debris on failure
+		return err
 	}
-	if len(mergeSet) == 0 {
-		tc.mu.Unlock()
-		return nil // Nothing to compact
 
-	}
-	targetIDs := slices.Sorted(maps.Keys(mergeSet))
+	return tc.commitMerge(plan, staged, tmps, layout) // Lock #2: swap + reconcile
+}
+
+func (tc *tinycask) copyLive(plan map[string]struct{}) (map[string]Entry, []tmpSlot, mergeLayout, error) {
+	targetIDs := slices.Sorted(maps.Keys(plan))
 
 	var snapshot []snapKey
 	for k, e := range tc.keydir {
-		if _, ok := mergeSet[e.FileID]; ok {
+		if _, ok := plan[e.FileID]; ok {
 			snapshot = append(snapshot, snapKey{key: k, e: e})
 		}
 	}
 
-	fds := make(map[string]*os.File, len(mergeSet))
-	for id := range mergeSet {
+	fds := make(map[string]*os.File, len(plan))
+	for id := range plan {
 		fds[id] = tc.segments[id].f
 	}
 	tc.mu.Unlock()
@@ -648,7 +641,7 @@ func (tc *tinycask) Merge() error {
 		k, e := sk.key, sk.e
 		val, err := readValFrom(fds[e.FileID], e)
 		if err != nil {
-			return fmt.Errorf("merge: read live key %q: %w", k, err)
+			return nil, nil, mergeLayout{}, fmt.Errorf("merge: read live key %q: %w", k, err)
 		}
 
 		rec := uint32(Header) + uint32(len(k)) + uint32(len(val))
@@ -657,28 +650,28 @@ func (tc *tinycask) Merge() error {
 		case tmpData == nil:
 			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
 			if err != nil {
-				return err
+				return nil, nil, mergeLayout{}, err
 			}
 			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
 
 		case tmpOff > 0 && int(tmpOff)+int(rec) > int(tc.opts.Threshold) && slot+1 < len(targetIDs):
 			if err = tmpData.Sync(); err != nil {
-				return err
+				return nil, nil, mergeLayout{}, err
 			}
 			if err = tmpHint.Sync(); err != nil {
-				return err
+				return nil, nil, mergeLayout{}, err
 			}
 			slot++
 			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
 			if err != nil {
-				return err
+				return nil, nil, mergeLayout{}, err
 			}
 			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
 			tmpOff = 0
 		}
 
 		if _, err = tmpData.Write(encode(e.Epoch, PUT, []byte(k), val)); err != nil {
-			return fmt.Errorf("merge: write record %q: %w", k, err)
+			return nil, nil, mergeLayout{}, fmt.Errorf("merge: write record %q: %w", k, err)
 		}
 		hintEnc := hintEncode(HintBlock{
 			Epoch:     e.Epoch,
@@ -688,7 +681,7 @@ func (tc *tinycask) Merge() error {
 			RecordOff: tmpOff,
 		}, []byte(k))
 		if _, err = tmpHint.Write(hintEnc); err != nil {
-			return fmt.Errorf("merge: write hint %q: %w", k, err)
+			return nil, nil, mergeLayout{}, fmt.Errorf("merge: write hint %q: %w", k, err)
 		}
 
 		staged[k] = Entry{
@@ -701,25 +694,70 @@ func (tc *tinycask) Merge() error {
 		tmpOff += rec
 	}
 
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-
-	var reused, obsolete []string
+	var layout mergeLayout
 	if tmpData == nil {
-		obsolete = targetIDs
+		layout.obsolete = targetIDs
 	} else {
-		reused = targetIDs[:slot+1]
-		obsolete = targetIDs[slot+1:]
+		layout.reused = targetIDs[:slot+1]
+		layout.obsolete = targetIDs[slot+1:]
 	}
 
 	for _, tmp := range tmps {
 		if err := tmp.data.Sync(); err != nil {
-			return err
+			return nil, nil, mergeLayout{}, err
 		}
 		if err := tmp.hint.Sync(); err != nil {
-			return err
+			return nil, nil, mergeLayout{}, err
 		}
 	}
+	return staged, tmps, layout, nil
+}
+
+// cleanupTemps discards temp segment debris left by a failed copyLive.
+func cleanupTemps(dir string, tmps []tmpSlot) {
+	for _, tmp := range tmps {
+		base := strings.TrimSuffix(tmp.dataID, ".data")
+		tmp.data.Close()
+		tmp.hint.Close()
+		os.Remove(filepath.Join(dir, base+".data.merge"))
+		os.Remove(filepath.Join(dir, base+".hint.merge"))
+	}
+}
+
+func (tc *tinycask) beginMerge() (map[string]struct{}, bool, error) {
+	tc.mu.Lock()
+	if tc.broken {
+		tc.mu.Unlock()
+		return nil, false, ErrCorrupted
+	}
+	if tc.isMerging {
+		tc.mu.Unlock()
+		return nil, false, ErrMergeInProgress
+	}
+	mergeSet := make(map[string]struct{}, len(tc.segments)-1)
+	for _, v := range tc.segments {
+		if v.id == tc.activeID {
+			continue
+		}
+		mergeSet[v.id] = struct{}{}
+	}
+	if len(mergeSet) == 0 {
+		tc.mu.Unlock()
+		return nil, false, nil
+	}
+	tc.isMerging = true
+	return mergeSet, true, nil
+}
+
+func (tc *tinycask) endMerge() {
+	tc.mu.Lock()
+	tc.isMerging = false
+	tc.mu.Unlock()
+}
+
+func (tc *tinycask) commitMerge(plan map[string]struct{}, staged map[string]Entry, tmps []tmpSlot, layout mergeLayout) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
 
 	for _, tmp := range tmps {
 		base := strings.TrimSuffix(tmp.dataID, ".data")
@@ -753,7 +791,7 @@ func (tc *tinycask) Merge() error {
 		return fmt.Errorf("merge: fsync dir after rename: %w", err)
 	}
 
-	for _, id := range obsolete {
+	for _, id := range layout.obsolete {
 		base := strings.TrimSuffix(id, ".data")
 		if seg, ok := tc.segments[id]; ok {
 			if err := seg.f.Close(); err != nil {
@@ -773,7 +811,7 @@ func (tc *tinycask) Merge() error {
 		return fmt.Errorf("merge: fsync dir after obsolete cleanup: %w", err)
 	}
 
-	for _, id := range reused {
+	for _, id := range layout.reused {
 		f, err := os.OpenFile(filepath.Join(tc.dir, id), os.O_RDONLY, 0o644)
 		if err != nil {
 			return fmt.Errorf("merge: failed to open file: %w", err)
@@ -794,7 +832,7 @@ func (tc *tinycask) Merge() error {
 		tc.dead[id] = 0
 	}
 
-	for _, id := range obsolete {
+	for _, id := range layout.obsolete {
 		delete(tc.dead, id)
 		delete(tc.segments, id)
 	}
@@ -805,7 +843,7 @@ func (tc *tinycask) Merge() error {
 			// Deleted mid copy
 			continue
 		}
-		if _, inSet := mergeSet[cur.FileID]; !inSet {
+		if _, inSet := plan[cur.FileID]; !inSet {
 			// Moved to active
 			continue
 		}
