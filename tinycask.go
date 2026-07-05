@@ -373,17 +373,13 @@ func (tc *tinycask) replayHint(id string) error {
 		if err != nil {
 			return err
 		}
-		if prev, ok := tc.keydir[hb.Key]; ok && prev.Epoch > hb.Epoch {
-			off += recordSize
-			continue
-		}
-		tc.keydir[hb.Key] = Entry{
+		tc.applyRecord(hb.Key, hb.Epoch, Entry{
 			FileID:       dataID,
 			RecordOffset: hb.RecordOff,
 			RecordSize:   Header + hb.KeySize + hb.ValueSize,
 			ValueSize:    hb.ValueSize,
 			Epoch:        hb.Epoch,
-		}
+		}, false)
 		off += recordSize
 	}
 	return nil
@@ -391,7 +387,7 @@ func (tc *tinycask) replayHint(id string) error {
 
 func (tc *tinycask) replayFile(id string) error {
 	seg := tc.segments[id]
-	var off, fileSize uint32
+	var off uint32
 
 	for {
 		buf := make([]byte, Header)
@@ -407,7 +403,6 @@ func (tc *tinycask) replayFile(id string) error {
 
 		recordSize := Header + keySize + valSize
 		record := make([]byte, recordSize)
-		fileSize += recordSize
 
 		if _, err := seg.f.ReadAt(record, int64(off)); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -420,28 +415,13 @@ func (tc *tinycask) replayFile(id string) error {
 			return ErrChecksumFailed
 		}
 
-		if block.Type == DELETE {
-			if prev, ok := tc.keydir[block.Key]; ok && prev.Epoch > block.Epoch {
-				off += recordSize
-				continue
-			}
-			delete(tc.keydir, block.Key)
-			off += recordSize
-			continue
-		}
-
-		if prev, ok := tc.keydir[block.Key]; ok && prev.Epoch > block.Epoch {
-			off += recordSize
-			continue
-		}
-		tc.keydir[block.Key] = Entry{
-			FileID:       seg.id,
+		tc.applyRecord(block.Key, block.Epoch, Entry{
+			Epoch:        block.Epoch,
 			RecordOffset: off,
+			FileID:       seg.id,
 			RecordSize:   recordSize,
 			ValueSize:    block.ValueSize,
-			Epoch:        block.Epoch,
-		}
-		tc.dead[id] = fileSize - recordSize
+		}, block.Type == DELETE)
 		off += recordSize
 	}
 
@@ -453,6 +433,22 @@ func (tc *tinycask) replayFile(id string) error {
 		}
 	}
 	return nil
+}
+
+func (tc *tinycask) applyRecord(key string, epoch int64, entry Entry, isDelete bool) {
+	prev, ok := tc.keydir[key]
+	if ok && prev.Epoch > epoch {
+		tc.dead[entry.FileID] += entry.RecordSize
+		return
+	}
+	if ok {
+		tc.dead[prev.FileID] += prev.RecordSize
+	}
+	if isDelete {
+		delete(tc.keydir, key)
+		return
+	}
+	tc.keydir[key] = entry
 }
 
 func (tc *tinycask) activeSegment() *Segment {

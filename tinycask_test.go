@@ -814,8 +814,58 @@ func TestReplay_DeleteAfterMerge_StaysGone(t *testing.T) {
 	}
 }
 
-// When every immutable record is dead, merge keeps no reused slots and drops all
-// inputs. The active segment (holding the latest tombstones) survives.
+func sumImmutableDead(tc *tinycask) uint32 {
+	var total uint32
+	for id := range tc.segments {
+		if id == tc.activeID {
+			continue
+		}
+		total += tc.dead[id]
+	}
+	return total
+}
+
+func TestReplay_DeadAccounting(t *testing.T) {
+	recSize := func(key string, val []byte) uint32 { return uint32(Header + len(key) + len(val)) }
+	val := []byte("0123456789") // 10 bytes; record = Header + 1 + 10
+
+	t.Run("all live keys report zero dead", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := Open(dir, WithThresholdOf(100))
+		require.NoError(t, err)
+		for _, k := range []string{"a", "b", "c", "d", "e", "f"} {
+			require.NoError(t, db.Put(k, val))
+		}
+		require.NoError(t, db.Close())
+
+		db2, err := Open(dir, WithThresholdOf(100))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db2.Close() })
+		tc := db2.(*tinycask)
+
+		require.Greater(t, len(tc.segments), 1, "precondition: writes rotated into immutable segments")
+		require.Equal(t, uint32(0), sumImmutableDead(tc), "no overwrites -> zero dead after reopen")
+	})
+
+	t.Run("superseded record counted dead in its own file", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := Open(dir, WithThresholdOf(60)) // one record per segment
+		require.NoError(t, err)
+		require.NoError(t, db.Put("a", val)) // a-v1 -> lands in an immutable file
+		require.NoError(t, db.Put("b", val))
+		require.NoError(t, db.Put("a", val)) // a-v2 supersedes a-v1
+		require.NoError(t, db.Close())
+
+		db2, err := Open(dir, WithThresholdOf(60))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db2.Close() })
+		tc := db2.(*tinycask)
+
+		require.Equal(t, recSize("a", val), sumImmutableDead(tc),
+			"exactly the superseded a-v1 record must be dead")
+	})
+}
+
 func TestMerge_AllDead(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(dir, WithThresholdOf(minThreshold))
@@ -842,7 +892,6 @@ func TestMerge_AllDead(t *testing.T) {
 	require.Empty(t, mergeTemps(t, dir), "merge must leave no .merge temps")
 }
 
-// Merge with only an active segment (no immutables) is a no-op, not an error.
 func TestMerge_NoImmutables(t *testing.T) {
 	db := newDB(t) // default threshold -> no rotation -> single active segment
 	require.NoError(t, db.Put("a", []byte("v1")))
@@ -877,8 +926,6 @@ func TestMerge_Idempotent(t *testing.T) {
 	require.Empty(t, mergeTemps(t, dir), "merge must leave no .merge temps")
 }
 
-// writeSeg drops raw encoded records straight into a .data file, bypassing the
-// write path — lets a test stage an exact on-disk layout (file id, epoch, order).
 func writeSeg(t *testing.T, dir, name string, recs ...[]byte) {
 	t.Helper()
 	var buf []byte
@@ -888,9 +935,6 @@ func writeSeg(t *testing.T, dir, name string, recs ...[]byte) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), buf, 0o644))
 }
 
-// Replay resolves duplicate keys by epoch, not file id. A torn merge can leave a
-// stale copy in a HIGHER-id segment beside the newer value in a lower-id merged
-// segment; the newer value must still win. Guards TODO 7 (PUT path).
 func TestReplay_EpochTiebreak(t *testing.T) {
 	dir := t.TempDir()
 	writeSeg(t, dir, fmt.Sprintf(dataFilePrefix, 1), encode(100, PUT, []byte("k"), []byte("new")))
