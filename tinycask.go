@@ -66,7 +66,7 @@ type tinycask struct {
 	broken    bool
 	opts      options
 	done      chan struct{}
-	dOnce     sync.Once
+	closeOnce sync.Once
 	wg        sync.WaitGroup
 	isMerging bool
 
@@ -190,13 +190,13 @@ const (
 
 const digits = 9
 
-func getFile(name string) FileKind {
+func classifyFile(name string) FileKind {
 	if len(name) < digits {
 		return NotRequested
 	}
 	prefix, suffix := name[:digits], name[digits:]
 	for i := range digits {
-		if prefix[0] < '0' || prefix[i] > '9' {
+		if prefix[i] < '0' || prefix[i] > '9' {
 			return NotRequested
 		}
 	}
@@ -230,7 +230,7 @@ func getDataAndHintFiles(entries []os.DirEntry) ([]string, []string) {
 		if e.IsDir() {
 			continue
 		}
-		kind := getFile(e.Name())
+		kind := classifyFile(e.Name())
 		switch kind {
 		case HintFile:
 			hintFiles = append(hintFiles, e.Name())
@@ -561,19 +561,24 @@ func (tc *tinycask) appendLocked(key string, val []byte, op OpType) (Entry, erro
 	return entry, nil
 }
 
+func (tc *tinycask) markDead(old Entry) {
+	tc.dead[old.FileID] += old.RecordSize
+}
+
 func (tc *tinycask) Put(key string, val []byte) error {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
-	if old, ok := tc.keydir[key]; ok {
-		tc.dead[old.FileID] += old.RecordSize
-	}
+	old, hadOld := tc.keydir[key]
 
 	entry, err := tc.appendLocked(key, val, PUT)
 	if err != nil {
 		return err
 	}
 
+	if hadOld {
+		tc.markDead(old)
+	}
 	tc.keydir[key] = entry
 	return nil
 }
@@ -633,22 +638,21 @@ func (tc *tinycask) Delete(key string) error {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
-	if old, ok := tc.keydir[key]; ok {
-		tc.dead[old.FileID] += old.RecordSize
-	}
-
 	if key == "" {
 		return ErrEmptyKey
 	}
 	if tc.broken {
 		return ErrCorrupted
 	}
-	if _, found := tc.keydir[key]; !found {
+
+	old, found := tc.keydir[key]
+	if !found {
 		return nil // no-op, skip tombstone
 	}
 	if _, err := tc.appendLocked(key, nil, DELETE); err != nil {
 		return err
 	}
+	tc.markDead(old)
 	delete(tc.keydir, key)
 	return nil
 }
@@ -1054,7 +1058,7 @@ func openTemp(dir, dataID string) (tmpData *os.File, tmpHint *os.File, err error
 }
 
 func (tc *tinycask) Close() error {
-	tc.dOnce.Do(func() { close(tc.done) })
+	tc.closeOnce.Do(func() { close(tc.done) })
 	tc.wg.Wait()
 	var errs []error
 	for _, seg := range tc.segments {
