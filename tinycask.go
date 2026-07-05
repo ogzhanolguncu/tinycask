@@ -103,7 +103,7 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 		}
 	}
 
-	err = tc.replayFromDisk()
+	err = tc.replay()
 	if err != nil {
 		return nil, fmt.Errorf("replay from disk failed for %s: %w", dir, err)
 	}
@@ -153,23 +153,35 @@ type Segment struct {
 	f      *os.File
 }
 
-// isSegmentFile reports whether name matches filePrefix ("%09d.data"):
-// exactly 9 digits followed by ".data".
-func isSegmentFile(name string) bool {
-	const suffix = ".data"
-	const digits = 9
-	if len(name) != digits+len(suffix) {
-		return false
+type FileKind int
+
+const (
+	NotRequested FileKind = iota
+	HintFile
+	DataFile
+)
+
+const digits = 9
+
+func getFile(name string) FileKind {
+	if len(name) < digits {
+		return NotRequested
 	}
-	if name[digits:] != suffix {
-		return false
-	}
+	prefix, suffix := name[:digits], name[digits:]
 	for i := range digits {
-		if name[i] < '0' || name[i] > '9' {
-			return false
+		if prefix[0] < '0' || prefix[i] > '9' {
+			return NotRequested
 		}
 	}
-	return true
+
+	switch suffix {
+	case ".hint":
+		return HintFile
+	case ".data":
+		return DataFile
+	default:
+		return NotRequested
+	}
 }
 
 func generateNextSegFileName(activeSeg string) (string, error) {
@@ -184,17 +196,25 @@ func generateNextSegFileName(activeSeg string) (string, error) {
 	return fmt.Sprintf(dataFilePrefix, n+1), nil
 }
 
-func getDataFiles(entries []os.DirEntry) []string {
-	// Keep only real segment files. Ignores dirs, editor temp files, lost+found,
-	// future .hint/.merge.tmp, etc. ReadDir is sorted, so this stays sorted.
-	var dataFiles []string
+func getDataAndHintFiles(entries []os.DirEntry) ([]string, []string) {
+	var dataFiles, hintFiles []string
+
 	for _, e := range entries {
-		if e.IsDir() || !isSegmentFile(e.Name()) {
+		if e.IsDir() {
 			continue
 		}
-		dataFiles = append(dataFiles, e.Name())
+		kind := getFile(e.Name())
+		switch kind {
+		case HintFile:
+			hintFiles = append(hintFiles, e.Name())
+		case DataFile:
+			dataFiles = append(dataFiles, e.Name())
+		default:
+			// no-op
+		}
+
 	}
-	return dataFiles
+	return dataFiles, hintFiles
 }
 
 func createSegment(dir, name string) (seg *Segment, err error) {
@@ -241,7 +261,7 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 		return nil, "", fmt.Errorf("cannot read dir %s: %w", dir, err)
 	}
 
-	dataFiles := getDataFiles(entries)
+	dataFiles, _ := getDataAndHintFiles(entries)
 	segments := make(map[string]*Segment)
 
 	if len(dataFiles) == 0 {
@@ -296,17 +316,76 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 	return segments, activeID, nil
 }
 
-func (tc *tinycask) replayFromDisk() error {
-	// Oldest -> newest so later writes overwrite earlier ones per key.
-	// filePrefix is zero-padded fixed width, so lexical order == numeric order.
+func (tc *tinycask) replay() error {
 	ids := slices.Sorted(maps.Keys(tc.segments))
 
+	entries, _ := os.ReadDir(tc.dir)
+	_, hintFiles := getDataAndHintFiles(entries)
+
+	var skipList []string
+	for _, h := range hintFiles {
+		skipList = append(skipList, h[:digits]+".data")
+	}
+
+	for _, id := range hintFiles {
+		if err := tc.replayHint(id); err != nil {
+			return err
+		}
+	}
+
 	for _, id := range ids {
+		if slices.Contains(skipList, id) {
+			continue
+		}
 		if err := tc.replayFile(id); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+func (tc *tinycask) replayHint(id string) error {
+	f, err := os.OpenFile(filepath.Join(tc.dir, id), os.O_RDONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to open readonly hint: %w", err)
+	}
+	dataID := id[:digits] + ".data"
+	var off uint32
+	for {
+		hdr := make([]byte, HintHeader)
+		if _, err := f.ReadAt(hdr, int64(off)); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+		keySize := binary.LittleEndian.Uint32(hdr[offHintKeySize:offHintValueSize])
+		recordSize := HintHeader + keySize
+		record := make([]byte, recordSize)
+		if _, err := f.ReadAt(record, int64(off)); err != nil {
+			if errors.Is(err, io.EOF) {
+				break // EOF
+			}
+			return err
+		}
+		hb, err := hintDecode(record)
+		if err != nil {
+			return err
+		}
+		if prev, ok := tc.keydir[hb.Key]; ok && prev.Epoch > hb.Epoch {
+			off += recordSize
+			continue
+		}
+		tc.keydir[hb.Key] = Entry{
+			FileID:       dataID,
+			RecordOffset: hb.RecordOff,
+			RecordSize:   Header + hb.KeySize + hb.ValueSize,
+			ValueSize:    hb.ValueSize,
+			Epoch:        hb.Epoch,
+		}
+		off += recordSize
+	}
 	return nil
 }
 

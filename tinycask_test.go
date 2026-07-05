@@ -788,6 +788,32 @@ func TestMerge_SurvivesReopen(t *testing.T) {
 	require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after reopen")
 }
 
+func TestReplay_DeleteAfterMerge_StaysGone(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+
+	want := seedForMerge(t, db)
+	require.NoError(t, db.Merge(), "Merge")
+
+	require.NoError(t, db.Delete("d"), "delete after merge")
+	delete(want, "d")
+	require.NoError(t, db.Close(), "Close before reopen")
+
+	db2, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "reopen")
+	t.Cleanup(func() { _ = db2.Close() })
+
+	_, err = db2.Get("d")
+	require.ErrorIs(t, err, ErrKeyNotFound, "key deleted after merge must stay gone")
+
+	for k, v := range want {
+		got, err := db2.Get(k)
+		require.NoError(t, err, "surviving key %q readable after reopen", k)
+		require.Equal(t, v, got, "value for %q after reopen", k)
+	}
+}
+
 // When every immutable record is dead, merge keeps no reused slots and drops all
 // inputs. The active segment (holding the latest tombstones) survives.
 func TestMerge_AllDead(t *testing.T) {
@@ -1010,4 +1036,28 @@ func TestAutoMerge_CompactsAllDeadSegments(t *testing.T) {
 		_, err := db.Get(k)
 		require.ErrorIs(t, err, ErrKeyNotFound, "%q must stay gone", k)
 	}
+}
+
+func TestGetDataAndHintFile(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{
+		"000000001.data",
+		"000000001.hint",
+		"000000002.data",
+		"000000003.hint",
+		"not-a-segment.txt",
+	}
+	for _, n := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, n), nil, 0o644))
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "subdir"), 0o755))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+
+	dataFiles, hintFiles := getDataAndHintFiles(entries)
+
+	// digits "000000001" seen first as .data, so its .hint is skipped.
+	require.ElementsMatch(t, []string{"000000001.data", "000000002.data"}, dataFiles)
+	require.ElementsMatch(t, []string{"000000001.hint", "000000003.hint"}, hintFiles)
 }
