@@ -70,6 +70,22 @@ func encode(epoch int64, typ OpType, key, val []byte) []byte {
 	return buf
 }
 
+func decodeValue(data []byte) ([]byte, error) {
+	if len(data) < Header {
+		return nil, fmt.Errorf("record too short: %d bytes, need at least %d", len(data), Header)
+	}
+	crc := binary.LittleEndian.Uint32(data[offCRC : offCRC+crcSize])
+	if crc != crc32.ChecksumIEEE(data[offEpoch:]) {
+		return nil, fmt.Errorf("crc mismatch")
+	}
+	keySize := binary.LittleEndian.Uint32(data[offKeySize:offValueSize])
+	valSize := binary.LittleEndian.Uint32(data[offValueSize:offKey])
+	if Header+int(keySize)+int(valSize) != len(data) {
+		return nil, fmt.Errorf("sizes inconsistent with buffer")
+	}
+	return data[offKey+keySize:], nil
+}
+
 func decode(data []byte) (Block, error) {
 	if len(data) < Header {
 		return Block{}, fmt.Errorf("record too short: %d bytes, need at least %d", len(data), Header)

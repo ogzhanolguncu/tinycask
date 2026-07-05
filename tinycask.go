@@ -17,6 +17,7 @@ import (
 	"time"
 
 	contract "github.com/ogzhanolguncu/bitcask/pkg"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -43,6 +44,7 @@ type Tinycask interface {
 	Keys() iter.Seq[string]
 	Fold(fn func(key string, val []byte) bool) error
 	Merge() error
+	Sync() error
 	Close() error
 }
 
@@ -157,6 +159,25 @@ type Segment struct {
 	id     string
 	offset uint32
 	f      *os.File
+	mmap   []byte // nil = not mapped (active segment or empty file)
+}
+
+func unmapSeg(s *Segment) {
+	if len(s.mmap) > 0 {
+		_ = unix.Munmap(s.mmap)
+		s.mmap = nil
+	}
+}
+
+func mmapReadOnly(f *os.File) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() == 0 {
+		return nil, nil
+	}
+	return unix.Mmap(int(f.Fd()), 0, int(fi.Size()), unix.PROT_READ, unix.MAP_SHARED)
 }
 
 type FileKind int
@@ -259,9 +280,6 @@ func createSegment(dir, name string) (seg *Segment, err error) {
 func loadSegments(dir string) (map[string]*Segment, string, error) {
 	var activeID string
 
-	// os.ReadDir returns entries sorted by filename. filePrefix is zero-padded
-	// fixed width, so lexical order == numeric order: the last entry is the
-	// highest id and therefore the active (writable) segment.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot read dir %s: %w", dir, err)
@@ -287,6 +305,7 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 		for i, name := range dataFiles {
 			isLast := i == len(dataFiles)-1
 			var f *os.File
+			var mmap []byte
 			if isLast {
 				f, err = os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 				if err != nil {
@@ -298,6 +317,10 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 					return nil, "", fmt.Errorf("failed to open readonly segments: %w", err)
 				}
 
+				mmap, err = mmapReadOnly(f)
+				if err != nil {
+					return nil, "", fmt.Errorf("failed to mmap: %w", err)
+				}
 			}
 
 			info, err := f.Stat()
@@ -309,6 +332,7 @@ func loadSegments(dir string) (map[string]*Segment, string, error) {
 				f:      f,
 				id:     name,
 				offset: uint32(info.Size()),
+				mmap:   mmap,
 			}
 
 			segments[name] = segment
@@ -559,19 +583,30 @@ func (tc *tinycask) readVal(e Entry) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrSegmentMissing, e.FileID)
 	}
-	return readValFrom(seg.f, e)
+	return readValFrom(seg.f, seg.mmap, e)
 }
 
-func readValFrom(f *os.File, e Entry) ([]byte, error) {
+func readValFrom(f *os.File, mmap []byte, e Entry) ([]byte, error) {
+	if len(mmap) > 0 {
+		record := mmap[e.RecordOffset : e.RecordOffset+e.RecordSize]
+		val, err := decodeValue(record)
+		if err != nil {
+			return nil, ErrChecksumFailed
+		}
+
+		out := make([]byte, len(val))
+		copy(out, val)
+		return out, nil
+	}
 	buf := make([]byte, e.RecordSize)
 	if _, err := f.ReadAt(buf, int64(e.RecordOffset)); err != nil {
 		return nil, err
 	}
-	block, err := decode(buf)
+	val, err := decodeValue(buf)
 	if err != nil {
 		return nil, ErrChecksumFailed
 	}
-	return block.Value, nil
+	return val, nil
 }
 
 func (tc *tinycask) Get(key string) ([]byte, error) {
@@ -655,6 +690,13 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 	return nil
 }
 
+func (tc *tinycask) Sync() error {
+	if err := tc.activeSegment().f.Sync(); err != nil {
+		return fmt.Errorf("sync failed: %w", err)
+	}
+	return nil
+}
+
 type HintBlock struct {
 	Epoch     int64
 	Key       string
@@ -707,6 +749,7 @@ func (tc *tinycask) commitInMemory(layout mergeLayout, staged map[string]Entry, 
 
 	for id, seg := range newSegs {
 		if old, ok := tc.segments[id]; ok {
+			unmapSeg(old)     // release mapping before dropping the old fd
 			_ = old.f.Close() // stale fd its file was replaced by rename
 		}
 		tc.segments[id] = seg
@@ -715,6 +758,7 @@ func (tc *tinycask) commitInMemory(layout mergeLayout, staged map[string]Entry, 
 
 	for _, id := range layout.obsolete {
 		if old, ok := tc.segments[id]; ok {
+			unmapSeg(old)     // release mapping before dropping the old fd
 			_ = old.f.Close() // file already removed from disk in stageFiles
 		}
 		delete(tc.segments, id)
@@ -760,7 +804,7 @@ func (tc *tinycask) copyLive(plan map[string]struct{}) (map[string]Entry, []tmpS
 
 	for _, sk := range snapshot {
 		k, e := sk.key, sk.e
-		val, err := readValFrom(fds[e.FileID], e)
+		val, err := readValFrom(fds[e.FileID], nil, e)
 		if err != nil {
 			return nil, nil, mergeLayout{}, fmt.Errorf("merge: read live key %q: %w", k, err)
 		}
@@ -921,6 +965,7 @@ func (tc *tinycask) stageFiles(tmps []tmpSlot, layout mergeLayout) (map[string]*
 	newSegs := make(map[string]*Segment, len(layout.reused))
 	closeStaged := func() {
 		for _, s := range newSegs {
+			unmapSeg(s)
 			_ = s.f.Close()
 		}
 	}
@@ -938,10 +983,18 @@ func (tc *tinycask) stageFiles(tmps []tmpSlot, layout mergeLayout) (map[string]*
 			return nil, fmt.Errorf("merge: cannot stat file: %w", err)
 		}
 
+		mmap, err := mmapReadOnly(f)
+		if err != nil {
+			_ = f.Close()
+			closeStaged()
+			return nil, fmt.Errorf("merge: failed to mmap: %w", err)
+		}
+
 		newSegs[id] = &Segment{
 			f:      f,
 			id:     id,
 			offset: uint32(info.Size()),
+			mmap:   mmap,
 		}
 	}
 
@@ -1010,6 +1063,8 @@ func (tc *tinycask) Close() error {
 				errs = append(errs, fmt.Errorf("sync segment %s: %w", seg.id, err))
 			}
 		}
+
+		unmapSeg(seg)
 
 		if err := seg.f.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close segment %s: %w", seg.id, err))
