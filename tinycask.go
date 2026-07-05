@@ -67,6 +67,10 @@ type tinycask struct {
 	dOnce     sync.Once
 	wg        sync.WaitGroup
 	isMerging bool
+
+	// Required for crash injection tests
+	rename func(oldpath, newpath string) error
+	remove func(name string) error
 }
 
 func Open(dir string, opts ...Option) (Tinycask, error) {
@@ -93,6 +97,8 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 		activeID: active,
 		opts:     o,
 		done:     make(chan struct{}),
+		rename:   os.Rename,
+		remove:   os.Remove,
 	}
 
 	entries, _ := os.ReadDir(tc.dir)
@@ -680,13 +686,53 @@ func (tc *tinycask) Merge() error {
 	}
 	defer tc.endMerge()
 
-	staged, tmps, layout, err := tc.copyLive(plan) // lock-free: the slow part
+	staged, tmps, layout, err := tc.copyLive(plan)
 	if err != nil {
-		cleanupTemps(tc.dir, tmps) // discard debris on failure
+		cleanupTemps(tc.dir, tmps)
 		return err
 	}
 
-	return tc.commitMerge(plan, staged, tmps, layout) // Lock #2: swap + reconcile
+	newSegs, err := tc.stageFiles(tmps, layout)
+	if err != nil {
+		return fmt.Errorf("merge: stage files: %w", err)
+	}
+
+	tc.commitInMemory(layout, staged, plan, newSegs)
+	return nil
+}
+
+func (tc *tinycask) commitInMemory(layout mergeLayout, staged map[string]Entry, plan map[string]struct{}, newSegs map[string]*Segment) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+
+	for id, seg := range newSegs {
+		if old, ok := tc.segments[id]; ok {
+			_ = old.f.Close() // stale fd its file was replaced by rename
+		}
+		tc.segments[id] = seg
+		tc.dead[id] = 0
+	}
+
+	for _, id := range layout.obsolete {
+		if old, ok := tc.segments[id]; ok {
+			_ = old.f.Close() // file already removed from disk in stageFiles
+		}
+		delete(tc.segments, id)
+		delete(tc.dead, id)
+	}
+
+	for k, v := range staged {
+		cur, ok := tc.keydir[k]
+		if !ok {
+			// Deleted mid copy
+			continue
+		}
+		if _, inSet := plan[cur.FileID]; !inSet {
+			// Moved to active
+			continue
+		}
+		tc.keydir[k] = v
+	}
 }
 
 func (tc *tinycask) copyLive(plan map[string]struct{}) (map[string]Entry, []tmpSlot, mergeLayout, error) {
@@ -830,10 +876,7 @@ func (tc *tinycask) endMerge() {
 	tc.mu.Unlock()
 }
 
-func (tc *tinycask) commitMerge(plan map[string]struct{}, staged map[string]Entry, tmps []tmpSlot, layout mergeLayout) error {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-
+func (tc *tinycask) stageFiles(tmps []tmpSlot, layout mergeLayout) (map[string]*Segment, error) {
 	for _, tmp := range tmps {
 		base := strings.TrimSuffix(tmp.dataID, ".data")
 		dataTmp := filepath.Join(tc.dir, base+".data.merge")
@@ -842,90 +885,67 @@ func (tc *tinycask) commitMerge(plan map[string]struct{}, staged map[string]Entr
 		hintDst := filepath.Join(tc.dir, base+".hint")
 
 		if err := tmp.data.Close(); err != nil {
-			return fmt.Errorf("merge: close temp data %s: %w", base, err)
+			return nil, fmt.Errorf("merge: close temp data %s: %w", base, err)
 		}
 		if err := tmp.hint.Close(); err != nil {
-			return fmt.Errorf("merge: close temp data %s: %w", base, err)
+			return nil, fmt.Errorf("merge: close temp hint %s: %w", base, err)
 		}
 
-		if old, ok := tc.segments[tmp.dataID]; ok {
-			if err := old.f.Close(); err != nil {
-				return fmt.Errorf("merge: close stale segment %s: %w", tmp.dataID, err)
-			}
+		if err := tc.rename(dataTmp, dataDst); err != nil {
+			return nil, fmt.Errorf("merge: rename %s: %w", dataTmp, err)
 		}
 
-		if err := os.Rename(dataTmp, dataDst); err != nil {
-			return fmt.Errorf("merge: rename %s: %w", dataTmp, err)
-		}
-
-		if err := os.Rename(hintTmp, hintDst); err != nil {
-			return fmt.Errorf("merge: rename %s: %w", hintTmp, err)
+		if err := tc.rename(hintTmp, hintDst); err != nil {
+			return nil, fmt.Errorf("merge: rename %s: %w", hintTmp, err)
 		}
 	}
 	if err := fsyncDir(tc.dir); err != nil {
-		return fmt.Errorf("merge: fsync dir after rename: %w", err)
+		return nil, fmt.Errorf("merge: fsync dir after rename: %w", err)
 	}
 
 	for _, id := range layout.obsolete {
 		base := strings.TrimSuffix(id, ".data")
-		if seg, ok := tc.segments[id]; ok {
-			if err := seg.f.Close(); err != nil {
-				return fmt.Errorf("merge: close surplus %s: %w", id, err)
-			}
-		}
-		if err := os.Remove(filepath.Join(tc.dir, id)); err != nil {
-			return fmt.Errorf("merge: remove obsolete %s: %w", id, err)
+		if err := tc.remove(filepath.Join(tc.dir, id)); err != nil {
+			return nil, fmt.Errorf("merge: remove obsolete %s: %w", id, err)
 		}
 
-		if err := os.Remove(filepath.Join(tc.dir, base+".hint")); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("merge: failed to remove hint file %s: %w", filepath.Join(tc.dir, base+".hint"), err)
+		if err := tc.remove(filepath.Join(tc.dir, base+".hint")); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("merge: failed to remove hint file %s: %w", filepath.Join(tc.dir, base+".hint"), err)
 		}
 	}
 
 	if err := fsyncDir(tc.dir); err != nil {
-		return fmt.Errorf("merge: fsync dir after obsolete cleanup: %w", err)
+		return nil, fmt.Errorf("merge: fsync dir after obsolete cleanup: %w", err)
 	}
 
+	newSegs := make(map[string]*Segment, len(layout.reused))
+	closeStaged := func() {
+		for _, s := range newSegs {
+			_ = s.f.Close()
+		}
+	}
 	for _, id := range layout.reused {
 		f, err := os.OpenFile(filepath.Join(tc.dir, id), os.O_RDONLY, 0o644)
 		if err != nil {
-			return fmt.Errorf("merge: failed to open file: %w", err)
+			closeStaged()
+			return nil, fmt.Errorf("merge: failed to open file: %w", err)
 		}
 
 		info, err := f.Stat()
 		if err != nil {
-			return fmt.Errorf("merge: cannot stat file: %w", err)
+			_ = f.Close()
+			closeStaged()
+			return nil, fmt.Errorf("merge: cannot stat file: %w", err)
 		}
 
-		segment := &Segment{
+		newSegs[id] = &Segment{
 			f:      f,
 			id:     id,
 			offset: uint32(info.Size()),
 		}
-
-		tc.segments[id] = segment
-		tc.dead[id] = 0
 	}
 
-	for _, id := range layout.obsolete {
-		delete(tc.dead, id)
-		delete(tc.segments, id)
-	}
-
-	for k, v := range staged {
-		cur, ok := tc.keydir[k]
-		if !ok {
-			// Deleted mid copy
-			continue
-		}
-		if _, inSet := plan[cur.FileID]; !inSet {
-			// Moved to active
-			continue
-		}
-		tc.keydir[k] = v
-	}
-
-	return nil
+	return newSegs, nil
 }
 
 func (tc *tinycask) checkIfEligibleForMerge() bool {

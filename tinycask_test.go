@@ -1105,3 +1105,161 @@ func TestGetDataAndHintFile(t *testing.T) {
 	require.ElementsMatch(t, []string{"000000001.data", "000000002.data"}, dataFiles)
 	require.ElementsMatch(t, []string{"000000001.hint", "000000003.hint"}, hintFiles)
 }
+
+func crashState(t *testing.T, dir string, truth map[string][]byte) {
+	t.Helper()
+
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "reopen from disk")
+	defer func() { _ = db.Close() }()
+
+	for k, want := range truth {
+		got, err := db.Get(k)
+		require.NoError(t, err, "recovered Get %q", k)
+		require.Equal(t, want, got, "recovered value for %q", k)
+	}
+
+	// No extra/resurrected keys: recovered set must be exactly truth.
+	seen := 0
+	for k := range db.Keys() {
+		seen++
+		_, ok := truth[k]
+		require.True(t, ok, "recovered unexpected key %q not in truth", k)
+	}
+	require.Equal(t, len(truth), seen, "recovered key count must match truth")
+}
+
+func TestCrash_ReopenAfterEachOp(t *testing.T) {
+	dir := t.TempDir()
+
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "initial Open")
+
+	truth := map[string][]byte{}
+
+	steps := []struct {
+		name string
+		do   func()
+	}{
+		{"put a", func() { v := taggedVal("a-v1"); require.NoError(t, db.Put("a", v)); truth["a"] = v }},
+		{"put b", func() { v := taggedVal("b-v1"); require.NoError(t, db.Put("b", v)); truth["b"] = v }},
+		{"put c", func() { v := taggedVal("c-v1"); require.NoError(t, db.Put("c", v)); truth["c"] = v }},
+		{"put d", func() { v := taggedVal("d-v1"); require.NoError(t, db.Put("d", v)); truth["d"] = v }},
+		{"put e", func() { v := taggedVal("e-v1"); require.NoError(t, db.Put("e", v)); truth["e"] = v }},
+		{"overwrite a", func() { v := taggedVal("a-v2"); require.NoError(t, db.Put("a", v)); truth["a"] = v }},
+		{"overwrite c", func() { v := taggedVal("c-v2"); require.NoError(t, db.Put("c", v)); truth["c"] = v }},
+		{"delete b", func() { require.NoError(t, db.Delete("b")); delete(truth, "b") }},
+		{"merge", func() { require.NoError(t, db.Merge()) }},
+		{"put f after merge", func() { v := taggedVal("f-v1"); require.NoError(t, db.Put("f", v)); truth["f"] = v }},
+		{"delete d after merge", func() { require.NoError(t, db.Delete("d")); delete(truth, "d") }},
+		{"resurrect b", func() { v := taggedVal("b-v2"); require.NoError(t, db.Put("b", v)); truth["b"] = v }},
+	}
+
+	for _, s := range steps {
+		s.do()
+
+		// Simulate "we stopped here": drop the running DB and rebuild from disk.
+		require.NoError(t, db.Close(), "Close after %q", s.name)
+		crashState(t, dir, truth)
+
+		db, err = Open(dir, WithThresholdOf(minThreshold))
+		require.NoError(t, err, "reopen to continue after %q", s.name)
+	}
+
+	require.NoError(t, db.Close())
+}
+
+// installFault swaps tc's injectable file ops so the chosen op errors on its nth
+// call. Instance-scoped: no global state, nothing to restore — the fault dies
+// with the *tinycask.
+func installFault(tc *tinycask, which string, nth int) {
+	calls := 0
+	trip := func() error {
+		calls++
+		if calls == nth {
+			return fmt.Errorf("injected crash on %s call %d", which, nth)
+		}
+		return nil
+	}
+	switch which {
+	case "rename":
+		tc.rename = func(a, b string) error {
+			if err := trip(); err != nil {
+				return err
+			}
+			return os.Rename(a, b)
+		}
+	case "remove":
+		tc.remove = func(p string) error {
+			if err := trip(); err != nil {
+				return err
+			}
+			return os.Remove(p)
+		}
+	}
+}
+
+func TestCrash_MergeFaultInjection_ReopenRecovers(t *testing.T) {
+	points := []struct {
+		which string
+		nth   int
+	}{
+		{"rename", 1}, // before any file changes on disk
+		{"rename", 2}, // slot-0 data swapped in, its hint not yet
+		{"rename", 3}, // into the next reused slot
+		{"remove", 1}, // all renames done; deleting the first obsolete .data
+		{"remove", 2}, // deleting the first obsolete .hint
+	}
+
+	for _, p := range points {
+		t.Run(fmt.Sprintf("%s_%d", p.which, p.nth), func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(dir, WithThresholdOf(minThreshold))
+			require.NoError(t, err, "Open")
+
+			truth := seedForMerge(t, db)
+			require.GreaterOrEqual(t, len(immutableSegs(t, dir, db.(*tinycask).activeID)), 3,
+				"precondition: several immutable segments to compact")
+
+			installFault(db.(*tinycask), p.which, p.nth)
+			err = db.Merge()
+			require.Error(t, err, "injected fault must surface from Merge")
+			require.Contains(t, err.Error(), "injected crash", "must be our fault, not a real one")
+
+			// Simulate the crash: abandon the running DB, rebuild purely from disk.
+			_ = db.Close() // best-effort
+
+			crashState(t, dir, truth) // every acknowledged write survives
+
+			db2, err := Open(dir, WithThresholdOf(minThreshold))
+			require.NoError(t, err, "reopen after crash")
+			_, err = db2.Get("b")
+			require.ErrorIs(t, err, ErrKeyNotFound, "deleted key must stay gone after crash")
+			require.NoError(t, db2.Close())
+		})
+	}
+}
+
+func TestCrash_MergeFaultInjection_InMemoryUsable(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(minThreshold))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = db.Close() })
+	tc := db.(*tinycask)
+
+	truth := seedForMerge(t, db)
+
+	installFault(tc, "rename", 7)
+	err = db.Merge()
+	require.Error(t, err, "injected fault must surface")
+
+	for k, want := range truth {
+		got, err := db.Get(k)
+		if tc.broken {
+			require.ErrorIs(t, err, ErrCorrupted, "broken DB must reject uniformly")
+			continue
+		}
+		require.NoError(t, err, "live key %q must stay readable after a failed merge", k)
+		require.Equal(t, want, got, "value for %q", k)
+	}
+}
