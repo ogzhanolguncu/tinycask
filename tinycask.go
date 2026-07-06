@@ -732,18 +732,18 @@ func (tc *tinycask) Merge() error {
 	}
 	defer tc.endMerge()
 
-	staged, tmps, layout, err := tc.copyLive(plan)
+	res, err := tc.copyLive(plan)
 	if err != nil {
-		cleanupTemps(tc.dir, tmps)
+		cleanupTemps(tc.dir, res.tmps)
 		return err
 	}
 
-	newSegs, err := tc.stageFiles(tmps, layout)
+	newSegs, err := tc.stageFiles(res.tmps, res.layout)
 	if err != nil {
 		return fmt.Errorf("merge: stage files: %w", err)
 	}
 
-	tc.commitInMemory(layout, staged, plan, newSegs)
+	tc.commitInMemory(res.layout, res.entries, plan, newSegs)
 	return nil
 }
 
@@ -783,7 +783,61 @@ func (tc *tinycask) commitInMemory(layout mergeLayout, staged map[string]Entry, 
 	}
 }
 
-func (tc *tinycask) copyLive(plan map[string]struct{}) (map[string]Entry, []tmpSlot, mergeLayout, error) {
+type mergeResult struct {
+	entries map[string]Entry
+	tmps    []tmpSlot
+	layout  mergeLayout
+}
+
+type mergeWriter struct {
+	dir       string
+	threshold int
+	targetIDs []string
+
+	data *os.File
+	hint *os.File
+	slot int
+	off  uint32
+	tmps []tmpSlot
+}
+
+func (w *mergeWriter) open() error {
+	data, hint, err := openTemp(w.dir, w.targetIDs[w.slot])
+	if err != nil {
+		return err
+	}
+	w.data, w.hint = data, hint
+	w.tmps = append(w.tmps, tmpSlot{w.targetIDs[w.slot], w.data, w.hint})
+	return nil
+}
+
+func (w *mergeWriter) ensureSlot(rec uint32) error {
+	switch {
+	case w.data == nil:
+		return w.open()
+	case w.off > 0 && int(w.off)+int(rec) > w.threshold && w.slot+1 < len(w.targetIDs):
+		if err := w.sync(); err != nil {
+			return err
+		}
+		w.slot++
+		w.off = 0
+		return w.open()
+	}
+	return nil
+}
+
+func (w *mergeWriter) sync() error {
+	return syncPair(w.data, w.hint)
+}
+
+func syncPair(data, hint *os.File) error {
+	if err := data.Sync(); err != nil {
+		return err
+	}
+	return hint.Sync()
+}
+
+func (tc *tinycask) copyLive(plan map[string]struct{}) (mergeResult, error) {
 	targetIDs := slices.Sorted(maps.Keys(plan))
 
 	var snapshot []snapKey
@@ -801,85 +855,50 @@ func (tc *tinycask) copyLive(plan map[string]struct{}) (map[string]Entry, []tmpS
 
 	staged := map[string]Entry{}
 
-	var tmps []tmpSlot
-	var tmpData, tmpHint *os.File
-	var tmpOff uint32
-	slot := 0
-
+	w := &mergeWriter{dir: tc.dir, threshold: int(tc.opts.Threshold), targetIDs: targetIDs}
 	for _, sk := range snapshot {
 		k, e := sk.key, sk.e
 		val, err := readValFrom(fds[e.FileID], nil, e)
 		if err != nil {
-			return nil, nil, mergeLayout{}, fmt.Errorf("merge: read live key %q: %w", k, err)
+			return mergeResult{}, fmt.Errorf("merge: read live key %q: %w", k, err)
 		}
 
 		rec := uint32(Header) + uint32(len(k)) + uint32(len(val))
-
-		switch {
-		case tmpData == nil:
-			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
-			if err != nil {
-				return nil, nil, mergeLayout{}, err
-			}
-			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
-
-		case tmpOff > 0 && int(tmpOff)+int(rec) > int(tc.opts.Threshold) && slot+1 < len(targetIDs):
-			if err = tmpData.Sync(); err != nil {
-				return nil, nil, mergeLayout{}, err
-			}
-			if err = tmpHint.Sync(); err != nil {
-				return nil, nil, mergeLayout{}, err
-			}
-			slot++
-			tmpData, tmpHint, err = openTemp(tc.dir, targetIDs[slot])
-			if err != nil {
-				return nil, nil, mergeLayout{}, err
-			}
-			tmps = append(tmps, tmpSlot{targetIDs[slot], tmpData, tmpHint})
-			tmpOff = 0
+		if err := w.ensureSlot(rec); err != nil {
+			return mergeResult{}, err
 		}
 
-		if _, err = tmpData.Write(encode(e.Epoch, PUT, []byte(k), val)); err != nil {
-			return nil, nil, mergeLayout{}, fmt.Errorf("merge: write record %q: %w", k, err)
+		if _, err = w.data.Write(encode(e.Epoch, PUT, []byte(k), val)); err != nil {
+			return mergeResult{}, fmt.Errorf("merge: write record %q: %w", k, err)
 		}
 		hintEnc := hintEncode(HintBlock{
-			Epoch:     e.Epoch,
-			Key:       k,
-			KeySize:   uint32(len(k)),
-			ValueSize: e.ValueSize,
-			RecordOff: tmpOff,
+			Epoch: e.Epoch, Key: k, KeySize: uint32(len(k)),
+			ValueSize: e.ValueSize, RecordOff: w.off,
 		}, []byte(k))
-		if _, err = tmpHint.Write(hintEnc); err != nil {
-			return nil, nil, mergeLayout{}, fmt.Errorf("merge: write hint %q: %w", k, err)
+		if _, err = w.hint.Write(hintEnc); err != nil {
+			return mergeResult{}, fmt.Errorf("merge: write hint %q: %w", k, err)
 		}
 
 		staged[k] = Entry{
-			FileID:       targetIDs[slot],
-			RecordOffset: tmpOff,
-			RecordSize:   rec,
-			ValueSize:    e.ValueSize,
-			Epoch:        e.Epoch,
+			FileID: targetIDs[w.slot], RecordOffset: w.off,
+			RecordSize: rec, ValueSize: e.ValueSize, Epoch: e.Epoch,
 		}
-		tmpOff += rec
+		w.off += rec
 	}
 
 	var layout mergeLayout
-	if tmpData == nil {
+	if w.data == nil {
 		layout.obsolete = targetIDs
 	} else {
-		layout.reused = targetIDs[:slot+1]
-		layout.obsolete = targetIDs[slot+1:]
+		layout.reused = targetIDs[:w.slot+1]
+		layout.obsolete = targetIDs[w.slot+1:]
 	}
-
-	for _, tmp := range tmps {
-		if err := tmp.data.Sync(); err != nil {
-			return nil, nil, mergeLayout{}, err
-		}
-		if err := tmp.hint.Sync(); err != nil {
-			return nil, nil, mergeLayout{}, err
+	for _, tmp := range w.tmps {
+		if err := syncPair(tmp.data, tmp.hint); err != nil {
+			return mergeResult{}, err
 		}
 	}
-	return staged, tmps, layout, nil
+	return mergeResult{entries: staged, tmps: w.tmps, layout: layout}, nil
 }
 
 // cleanupTemps discards temp segment debris left by a failed copyLive.
