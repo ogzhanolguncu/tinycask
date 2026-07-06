@@ -1,0 +1,147 @@
+package main
+
+import (
+	"fmt"
+	"sync/atomic"
+	"testing"
+)
+
+// BenchmarkGet measures read latency on immutable segments (the mmap path).
+// A small threshold forces rotation so most keys live in non-active segments;
+// reopening maps those segments, so Get hits mmap rather than pread.
+func BenchmarkGet(b *testing.B) {
+	dir := b.TempDir()
+
+	const n = 5000
+	db, err := Open(dir, WithThresholdOf(4<<10)) // 4 KiB -> lots of rotation
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := make([]byte, 128)
+	keys := make([]string, n)
+	for i := range n {
+		keys[i] = fmt.Sprintf("key-%06d", i)
+		if err := db.Put(keys[i], val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	// Reopen: immutable segments now mmapped.
+	db2, err := Open(dir, WithThresholdOf(4<<10))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db2.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := db2.Get(keys[i%n]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkParallel is the workload the "lock-free keydir" question is actually
+// about. Single-threaded BenchmarkGet can never show lock cost — this drives
+// Get/Put concurrently across GOMAXPROCS goroutines so tc.mu contention shows up
+// in ns/op.
+//
+// Two axes:
+//   - mix: read ratio, from read-only baseline to 50/50. Writes take the
+//     exclusive Lock; every writer blocks every reader for the duration Put
+//     holds tc.mu.
+//   - sync: None isolates the pure lock+map+mmap contention (the real
+//     keydir-concurrency question). OSync layers on the fsync-under-lock cost
+//     (tinycask.go:544) — that's the ms-scale window where a writer starves all
+//     readers, and the thing a lock-free keydir would/wouldn't fix.
+//
+// Compare within a sync strategy: read-only vs write-50pct tells you how much
+// the writer lock degrades reads. If read-only and write-heavy are close under
+// None, the keydir lock is not your bottleneck.
+//
+//	go test -bench=BenchmarkParallel -benchmem -cpu=1,4,8
+func BenchmarkParallel(b *testing.B) {
+	const n = 5000
+	val := make([]byte, 128)
+
+	strats := []struct {
+		name string
+		opt  Option
+	}{
+		{"sync-none", WithSyncStrat(Strat{Kind: None})},
+		{"sync-osync", WithSyncStrat(Strat{Kind: OSync})},
+	}
+	// writeEvery: 1 write per this many ops (0 = read-only baseline).
+	mixes := []struct {
+		name       string
+		writeEvery int
+	}{
+		{"read-only", 0},
+		{"write-1pct", 100},
+		{"write-10pct", 10},
+		{"write-50pct", 2},
+	}
+
+	for _, s := range strats {
+		for _, m := range mixes {
+			b.Run(s.name+"/"+m.name, func(b *testing.B) {
+				dir := b.TempDir()
+				// 64 KiB threshold: writers rotate segments occasionally (realistic)
+				// without exploding disk over a long -benchtime run.
+				const thresh = 64 << 10
+
+				// Populate under None so setup pays zero fsyncs, then reopen under
+				// the measured strategy — otherwise OSync setup does n fsyncs per
+				// sub-bench and dwarfs the measurement.
+				keys := make([]string, n)
+				pop, err := Open(dir, WithThresholdOf(thresh), WithSyncStrat(Strat{Kind: None}))
+				if err != nil {
+					b.Fatal(err)
+				}
+				for i := range n {
+					keys[i] = fmt.Sprintf("key-%06d", i)
+					if err := pop.Put(keys[i], val); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := pop.Close(); err != nil {
+					b.Fatal(err)
+				}
+
+				db, err := Open(dir, WithThresholdOf(thresh), s.opt)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer db.Close()
+
+				var gid atomic.Int64
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					// Each goroutine walks its own slice of the keyspace so they
+					// don't hammer one hot map entry in lockstep. A local counter
+					// (not math/rand, whose global lock would dominate) decides
+					// read vs write.
+					i := int(gid.Add(1)) * (n / 8)
+					for pb.Next() {
+						k := keys[i%n]
+						if m.writeEvery > 0 && i%m.writeEvery == 0 {
+							if err := db.Put(k, val); err != nil {
+								b.Error(err)
+								return
+							}
+						} else {
+							if _, err := db.Get(k); err != nil {
+								b.Error(err)
+								return
+							}
+						}
+						i++
+					}
+				})
+			})
+		}
+	}
+}

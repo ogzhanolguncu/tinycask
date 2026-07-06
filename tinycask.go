@@ -20,6 +20,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The lock-correctness fixes. The interval-sync goroutine and public Sync() both call activeSegment() with no lock while writers mutate activeID/segments. That's a live data race, not an optimization. This is the one thing on the whole list I'd call should, not could. Do it regardless of anything else.
+// *Segment in Entry (your #1). Drops a map lookup per read, zero risk, tiny change. You already committed to it. Good.
+
 const (
 	dataFilePrefix = "%09d.data"
 	hintFilePrefix = "%09d.hint"
@@ -695,7 +698,14 @@ func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
 }
 
 func (tc *tinycask) Sync() error {
-	if err := tc.activeSegment().f.Sync(); err != nil {
+	tc.mu.RLock()
+	if tc.broken {
+		tc.mu.RUnlock()
+		return ErrCorrupted
+	}
+	seg := tc.activeSegment()
+	tc.mu.RUnlock()
+	if err := seg.f.Sync(); err != nil {
 		return fmt.Errorf("sync failed: %w", err)
 	}
 	return nil
