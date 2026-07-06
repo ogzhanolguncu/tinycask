@@ -129,7 +129,9 @@ func Open(dir string, opts ...Option) (Tinycask, error) {
 				case <-tc.done:
 					return
 				case <-ticker.C:
-					if err := tc.activeSegment().f.Sync(); err != nil {
+					// tc.Sync() grabs the active segment under RLock, so this no
+					// longer races writers mutating activeID/segments on rotation.
+					if err := tc.Sync(); err != nil {
 						log.Printf("interval sync failed: %v", err)
 					}
 				}
@@ -677,16 +679,26 @@ func (tc *tinycask) Keys() iter.Seq[string] {
 }
 
 func (tc *tinycask) Fold(fn func(string, []byte) bool) error {
+	tc.mu.RLock()
 	if tc.broken {
+		tc.mu.RUnlock()
 		return ErrCorrupted
 	}
-
-	tc.mu.RLock()
-	snapshot := maps.Clone(tc.keydir)
+	keys := make([]string, 0, len(tc.keydir))
+	for k := range tc.keydir {
+		keys = append(keys, k)
+	}
 	tc.mu.RUnlock()
 
-	for k, v := range snapshot {
-		val, err := tc.readVal(v)
+	for _, k := range keys {
+		tc.mu.RLock()
+		e, ok := tc.keydir[k]
+		if !ok {
+			tc.mu.RUnlock()
+			continue // deleted since the key snapshot
+		}
+		val, err := tc.readVal(e)
+		tc.mu.RUnlock()
 		if err != nil {
 			return fmt.Errorf("fold: read key %q: %w", k, err)
 		}

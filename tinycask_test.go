@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -1262,4 +1263,103 @@ func TestCrash_MergeFaultInjection_InMemoryUsable(t *testing.T) {
 		require.NoError(t, err, "live key %q must stay readable after a failed merge", k)
 		require.Equal(t, want, got, "value for %q", k)
 	}
+}
+
+// Race regression for the interval-sync goroutine. With a tiny threshold every
+// Put rotates the active segment (writes tc.segments + tc.activeID), while the
+// 1ms ticker fsyncs the active segment. Before the fix the ticker read
+// activeSegment() with no lock -> concurrent map read/write, a fatal race.
+// Run under -race; must be clean.
+func TestRace_IntervalSyncDuringRotation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(128), WithSyncStrat(Strat{Kind: Interval, IntervalMs: 1}))
+	require.NoError(t, err, "Open")
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		val := make([]byte, 64) // header + key + 64 > 128 => rotate ~every Put
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if err := db.Put(fmt.Sprintf("k%d", i), val); err != nil {
+				t.Errorf("Put: %v", err)
+				return
+			}
+		}
+	}()
+
+	time.Sleep(200 * time.Millisecond) // let the ticker and rotation interleave
+	close(done)
+	wg.Wait()
+	require.NoError(t, db.Close(), "Close")
+}
+
+// Race regression for Fold vs Merge. Fold reads each value; Merge unmaps and
+// closes the old segments those values live in. Before the fix Fold read values
+// after releasing the lock, so a concurrent Merge could free the mmap mid-read
+// (segfault) or race the segments map. A writer keeps producing dead bytes so
+// every Merge has work. Run under -race; must be clean.
+func TestRace_FoldDuringMerge(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithThresholdOf(256))
+	require.NoError(t, err, "Open")
+
+	const nKeys = 200
+	val := make([]byte, 32)
+	for round := 0; round < 3; round++ { // seed many immutable segments
+		for i := 0; i < nKeys; i++ {
+			require.NoError(t, db.Put(fmt.Sprintf("k%d", i), val), "seed Put")
+		}
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	stopped := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+
+	wg.Add(3)
+	go func() { // writer: keeps creating dead bytes to merge
+		defer wg.Done()
+		for i := 0; !stopped(); i++ {
+			if err := db.Put(fmt.Sprintf("k%d", i%nKeys), val); err != nil {
+				t.Errorf("Put: %v", err)
+				return
+			}
+		}
+	}()
+	go func() { // merger: unmaps/closes old segments repeatedly
+		defer wg.Done()
+		for !stopped() {
+			if err := db.Merge(); err != nil {
+				t.Errorf("Merge: %v", err)
+				return
+			}
+		}
+	}()
+	go func() { // folder: must never touch an unmapped/closed segment
+		defer wg.Done()
+		for !stopped() {
+			if err := db.Fold(func(_ string, _ []byte) bool { return true }); err != nil {
+				t.Errorf("Fold: %v", err)
+				return
+			}
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(done)
+	wg.Wait()
+	require.NoError(t, db.Close(), "Close")
 }
