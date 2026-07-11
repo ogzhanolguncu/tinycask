@@ -6,7 +6,7 @@ This implementation is loyal to the original paper in many aspects, but differs 
 
 ## Improvements over the paper
 
-**mmap for immutable reads.** Original paper does not mention how to speed up immutable file reads, so I went with `mmap` otherwise you constantly have to do the `pread` syscall which isn't optimal. See the difference below:
+Original paper does not mention how to speed up immutable file reads, so I went with `mmap` otherwise you constantly have to do the `pread` syscall which isn't optimal. See the difference below:
 
 ```sh
 Result
