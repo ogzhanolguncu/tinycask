@@ -6,6 +6,85 @@ import (
 	"testing"
 )
 
+// BenchmarkReadPath is the A/B that answers "what did mmap buy us?". It grabs a
+// real immutable, mmapped segment plus one of its keydir entries, then calls
+// readValFrom twice on the exact same record:
+//
+//   - mmap:  readValFrom(f, seg.mmap, e) — slice the page-cache-backed mapping,
+//     decode, and copy out. No syscall on a warm page.
+//   - pread: readValFrom(f, nil, e)      — the pre-mmap path: make([]byte) +
+//     ReadAt (pread(2)) + decode.
+//
+// Same file, same offset, same decode/copy work — the only difference is the
+// read mechanism, so the delta is the mmap win in isolation. Run:
+//
+//	go test -bench=BenchmarkReadPath -benchmem
+func BenchmarkReadPath(b *testing.B) {
+	dir := b.TempDir()
+
+	const n = 5000
+	val := make([]byte, 128)
+	db, err := Open(dir, WithThresholdOf(4<<10)) // force rotation -> immutable segs
+	if err != nil {
+		b.Fatal(err)
+	}
+	keys := make([]string, n)
+	for i := range n {
+		keys[i] = fmt.Sprintf("key-%06d", i)
+		if err := db.Put(keys[i], val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	db2, err := Open(dir, WithThresholdOf(4<<10))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db2.Close()
+
+	tc := db2.(*tinycask)
+
+	// Find a key living in a mmapped (non-active) segment.
+	var e Entry
+	var seg *Segment
+	tc.mu.RLock()
+	for _, k := range keys {
+		ent, ok := tc.keydir[k]
+		if !ok {
+			continue
+		}
+		s := tc.segments[ent.FileID]
+		if s != nil && len(s.mmap) > 0 {
+			e, seg = ent, s
+			break
+		}
+	}
+	tc.mu.RUnlock()
+	if seg == nil {
+		b.Fatal("no mmapped segment found")
+	}
+
+	b.Run("mmap", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := readValFrom(seg.f, seg.mmap, e); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("pread", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := readValFrom(seg.f, nil, e); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 // BenchmarkGet measures read latency on immutable segments (the mmap path).
 // A small threshold forces rotation so most keys live in non-active segments;
 // reopening maps those segments, so Get hits mmap rather than pread.
