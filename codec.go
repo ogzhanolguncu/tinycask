@@ -6,7 +6,7 @@ import (
 	"hash/crc32"
 	"math"
 
-	contract "github.com/ogzhanolguncu/bitcask/pkg"
+	contract "github.com/ogzhanolguncu/tinycask/pkg"
 )
 
 const (
